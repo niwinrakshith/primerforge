@@ -1,0 +1,245 @@
+"""S6: text and HTML reports."""
+from __future__ import annotations
+
+import csv
+import html
+import json
+from pathlib import Path
+
+from . import figures
+
+
+def _pretty(label: str) -> str:
+    """GCF_008245025.1:Campylobacter_lari -> Campylobacter lari (GCF_008245025.1)"""
+    acc, _, name = label.partition(":")
+    name = name.replace("_", " ").strip()
+    return f"{name} ({acc})" if name else acc
+
+
+def _group_nontarget(products: list) -> list:
+    """One line per genome, not one per binding site. Several identical hits
+    usually mean a multi-copy locus (rRNA operons), not several problems."""
+    by: dict = {}
+    for q in products:
+        by.setdefault(q["genome"], []).append(q["size"])
+    return [(_pretty(k), len(v), sorted(set(v))) for k, v in sorted(by.items())]
+
+
+def _oligo_rows(s):
+    rows = [("Forward", s["forward"]), ("Reverse", s["reverse"])]
+    if s.get("probe"):
+        rows.append(("Probe", s["probe"]))
+    return rows
+
+
+def text_report(out: dict, top: int = 3) -> str:
+    if not out.get("ok"):
+        return (f"No primer sets passed.\nReason: {out.get('reason')}\n"
+                + json.dumps(out.get("explain", {}), indent=2))
+    L = []
+    A = L.append
+    A(f"PrimerForge — {out['mode']} design")
+    A(f"Organism : {out['organism']} (taxid {out['taxid']})")
+    A(f"Template : {out['template']}")
+    A(f"GC       : {out['template_gc']}%")
+    for adj in out["adjustments"]:
+        A(f"  adjusted: {adj}")
+    A(f"Tested   : {out.get('n_include', len(out['target_genomes']))} "
+      f"{out.get('include_unit', 'target genomes')}, "
+      f"{out.get('n_exclude', len(out['nontarget_genomes']))} "
+      f"{out.get('exclude_unit', 'non-target genomes')}")
+    for n in out.get("notes", []):
+        A(f"Note     : {n}")
+    A("")
+    for i, r in enumerate(out["results"][:top], 1):
+        s, ev = r["set"], r["evaluation"]
+        A(f"--- Set {i}   score {r['score']}  "
+          f"amplicon {s['pair']['amplicon_len']} bp ---")
+        for label, o in _oligo_rows(s):
+            A(f"  {label:<8} {o['seq']}")
+            A(f"  {'':<8} Tm {o['tm']} C   GC {o['gc']}%   {o['len']} nt")
+        A(f"  Inclusivity : {ev['inclusivity_n']}/{ev['inclusivity_total']} "
+          f"{out.get('include_unit', 'target genomes')} "
+          f"({ev['inclusivity_pct']}%)")
+        if ev["nontarget_total"]:
+            A(f"  Exclusivity : "
+              + (f"clean — no product in any of "
+                 f"{ev['nontarget_total']} {out.get('exclude_unit', 'non-targets')}"
+                 if ev["exclusivity_ok"]
+                 else f"FAILS — amplifies {len(ev['nontarget_products'])} "
+                      f"non-target site(s)"))
+            for nm, n, sizes in _group_nontarget(ev["nontarget_products"]):
+                sz = ", ".join(f"{x} bp" for x in sizes)
+                A(f"                {nm} - {sz}" + (f" x{n}" if n > 1 else ""))
+        if ev["off_target_in_targets"]:
+            A(f"  Off-target  : {len(ev['off_target_in_targets'])} extra "
+              f"product(s) inside target genomes")
+        if ev["probe_binds_all"] is False:
+            A("  Probe       : does NOT bind inside every amplicon")
+        for w in s.get("warnings", []):
+            A(f"  Warning     : {w}")
+        if (s.get("probe") or {}).get("alt_strand_seq"):
+            A(f"  Alt probe   : {s['probe']['alt_strand_seq']}  "
+              f"(reverse complement — use this strand)")
+        A("")
+    A("Specificity is only ever 'against the genomes tested'. "
+      "A strain absent from NCBI cannot be checked here.")
+    A("These are candidate designs. Validate at the bench before use.")
+    return "\n".join(L)
+
+
+CSS = """
+body{font:15px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
+max-width:960px;margin:0 auto;padding:28px 20px;color:#14110f;background:#fff}
+h1{font-size:26px;margin:0 0 4px}h2{font-size:18px;margin:28px 0 8px}
+.meta{color:#5d574f;font-size:14px;margin-bottom:18px}
+.card{border:1px solid #ddd8d0;border-radius:8px;padding:16px;margin:14px 0}
+.card.best{border-color:#00a86b;border-width:2px}
+table{border-collapse:collapse;width:100%;margin:8px 0}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #eee;font-size:14px}
+th{color:#5d574f;font-weight:600}
+code,.seq{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;
+word-break:break-all}
+.ok{color:#00794f;font-weight:600}.bad{color:#c1121f;font-weight:600}
+.warn{background:#fff6e5;border-left:3px solid #d08700;padding:8px 10px;
+margin:8px 0;font-size:14px}
+.note{color:#5d574f;font-size:13px;margin-top:24px;border-top:1px solid #eee;
+padding-top:12px}
+.bar{height:8px;background:#eee;border-radius:4px;overflow:hidden;margin-top:4px}
+.bar>i{display:block;height:100%;background:#00a86b}
+.adj{background:#f1f6ff;border-left:3px solid #2f6fd0;padding:8px 10px;
+margin:6px 0;font-size:13px}
+.fig{margin:14px 0 6px}
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:13px;color:#5d574f;
+margin:2px 0 10px}
+.legend i{display:inline-block;width:11px;height:11px;border-radius:3px;
+margin-right:5px;vertical-align:-1px}
+:root{--s1:#257de0;--s2:#f47230;--s3:#00b894;--ink:#14110f;--mut:#5d574f;
+--line:#ddd8d0;--bg:#fff;--box:#f5f3f0}
+@media(prefers-color-scheme:dark){:root{--s1:#338ced;--s2:#e76624;
+--s3:#00a888;--ink:#ece7e1;--mut:#9c9c9c;--line:#332e28;--bg:#12100e;
+--box:#1b1815}body{background:#12100e;color:#ece7e1}
+.card{border-color:#332e28}th,td{border-color:#262220}.bar{background:#262220}
+.warn{background:#2a2113}.adj{background:#111b2b}.note{border-color:#262220}}
+"""
+
+
+def html_report(out: dict, path: Path, top: int = 5) -> Path:
+    e = html.escape
+    p = []
+    A = p.append
+    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      f"<title>PrimerForge report</title><style>{CSS}</style></head><body>")
+    if not out.get("ok"):
+        A(f"<h1>No primer sets passed</h1><p>{e(str(out.get('reason')))}</p>"
+          f"<pre>{e(json.dumps(out.get('explain', {}), indent=2))}</pre>"
+          "</body></html>")
+        path.write_text("".join(p))
+        return path
+
+    A(f"<h1>{e(out['organism'])}</h1>")
+    A(f"<div class=meta>{e(out['mode'])} design &middot; {e(out['template'])}"
+      f" &middot; {out['template_gc']}% GC &middot; tested against "
+      f"{out.get('n_include', len(out['target_genomes']))} "
+      f"{e(out.get('include_unit', 'target genomes'))} and "
+      f"{out.get('n_exclude', len(out['nontarget_genomes']))} "
+      f"{e(out.get('exclude_unit', 'non-target genomes'))}</div>")
+    for n in out.get("notes", []):
+        A(f"<div class=adj>{e(n)}</div>")
+    for adj in out["adjustments"]:
+        A(f"<div class=adj>Rule adjusted: {e(adj)}</div>")
+
+    for i, r in enumerate(out["results"][:top], 1):
+        s, ev = r["set"], r["evaluation"]
+        best = " best" if i == 1 else ""
+        A(f"<div class='card{best}'>")
+        A(f"<h2>Set {i} &middot; score {r['score']} &middot; "
+          f"{s['pair']['amplicon_len']} bp amplicon</h2>")
+        A("<table><tr><th>Oligo</th><th>Sequence (5'&rarr;3')</th>"
+          "<th>Tm</th><th>GC</th><th>Length</th></tr>")
+        for label, o in _oligo_rows(s):
+            A(f"<tr><td>{label}</td><td class=seq>{e(o['seq'])}</td>"
+              f"<td>{o['tm']} &deg;C</td><td>{o['gc']}%</td>"
+              f"<td>{o['len']} nt</td></tr>")
+        A("</table>")
+        A(f"<div class=fig>{figures.binding_map(s)}</div>")
+        leg = [("Forward", "var(--s1)"), ("Reverse", "var(--s2)")]
+        if s.get("probe"):
+            leg.append(("Probe", "var(--s3)"))
+        A("<div class=legend>" + "".join(
+            f"<span><i style='background:{c}'></i>{n}</span>" for n, c in leg)
+          + "</div>")
+        A(f"<div class=fig>{figures.coverage_bar(ev)}</div>")
+        if ev["nontarget_total"] and not ev["exclusivity_ok"]:
+            A("<p>Also amplifies in:</p><ul>")
+            for nm, n, sizes in _group_nontarget(ev["nontarget_products"]):
+                sz = ", ".join(f"{x} bp" for x in sizes)
+                copies = f" &times;{n}" if n > 1 else ""
+                A(f"<li>{e(nm)} — {e(sz)}{copies}</li>")
+            A("</ul>")
+        if ev["off_target_in_targets"]:
+            A(f"<div class=warn>{len(ev['off_target_in_targets'])} additional "
+              "product(s) inside the target genomes — check for a second "
+              "binding site.</div>")
+        if ev["probe_binds_all"] is False:
+            A("<div class=warn>The probe does not bind inside every "
+              "amplicon.</div>")
+        for w in s.get("warnings", []):
+            A(f"<div class=warn>{e(w)}</div>")
+        alt = (s.get("probe") or {}).get("alt_strand_seq")
+        if alt:
+            A(f"<p>Alternative probe strand (reverse complement, C-rich): "
+              f"<code>{e(alt)}</code></p>")
+        A(f"<p class=seq style='color:#5d574f'>Amplicon: "
+          f"{e(s['pair']['amplicon_seq'])}</p>")
+        A("</div>")
+
+    if out["mode"] == "conventional":
+        A("<h2>Expected gel</h2>")
+        A(f"<div class=fig>{figures.gel(out['results'][:top])}</div>")
+        A("<p class=meta>Simulated from the predicted product sizes; "
+          "migration is approximate.</p>")
+    if out.get("regions"):
+        A("<h2>Regions searched</h2><table><tr><th>Region</th>"
+          "<th>Present in</th><th>Mean identity</th><th>GC</th></tr>")
+        for rg in out["regions"]:
+            A(f"<tr><td class=seq>{e(rg['id'])}</td>"
+              f"<td>{rg['present_in']}/{rg['of_targets']} targets</td>"
+              f"<td>{rg['mean_identity']}%</td><td>{rg['gc']}%</td></tr>")
+        A("</table>")
+    A("<div class=note>Specificity is reported only against the genomes "
+      "tested; a strain absent from NCBI cannot be checked. These are "
+      "candidate designs and have not been validated at the bench."
+      "<br>Non-target genomes tested: "
+      + e(", ".join(_pretty(x) for x in out["nontarget_genomes"]))
+      + "</div></body></html>")
+    path.write_text("".join(p))
+    return path
+
+
+def csv_report(out: dict, path: Path) -> Path:
+    """Flat table for ordering oligos."""
+    rows = []
+    for i, r in enumerate(out.get("results", []), 1):
+        s, ev = r["set"], r["evaluation"]
+        base = {
+            "set": i,
+            "score": r["score"],
+            "organism": out["organism"],
+            "template": r.get("template", out.get("template", "")),
+            "amplicon_bp": s["pair"]["amplicon_len"],
+            "inclusivity": f'{ev["inclusivity_n"]}/{ev["inclusivity_total"]}',
+            "exclusivity_clean": ev["exclusivity_ok"],
+            "warnings": "; ".join(s.get("warnings", [])),
+        }
+        for role, o in _oligo_rows(s):
+            rows.append({**base, "oligo": role, "sequence": o["seq"],
+                         "tm_C": o["tm"], "gc_pct": o["gc"], "length_nt": o["len"]})
+    if not rows:
+        return path
+    with open(path, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    return path

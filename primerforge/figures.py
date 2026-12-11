@@ -1,0 +1,157 @@
+"""Report figures, drawn as inline SVG.
+
+SVG rather than a plotting library: no extra dependency, scales cleanly, and
+works in both light and dark themes through CSS variables.
+"""
+from __future__ import annotations
+
+import html
+import math
+
+# Categorical slots, validated for both surfaces (OKLab CVD separation
+# dE >= 12.6 light / 12.8 dark, normal-vision >= 27). Every mark is also
+# directly labelled, which is what the light-mode contrast warning requires.
+F_COLOR = "var(--s1,#257de0)"
+R_COLOR = "var(--s2,#f47230)"
+P_COLOR = "var(--s3,#00b894)"
+INK = "var(--ink,#191919)"
+MUTED = "var(--mut,#666666)"
+RULE = "var(--line,#d9d9d9)"
+
+
+def _e(s) -> str:
+    return html.escape(str(s))
+
+
+def binding_map(pset: dict, width: int = 840) -> str:
+    """Where each oligo sits on the amplicon."""
+    amp = pset["pair"]["amplicon_len"]
+    amp_start = pset["pair"]["amplicon_start"]
+    f, r = pset["forward"], pset["reverse"]
+    probe = pset.get("probe")
+
+    pad, h = 28, 150
+    w = width - 2 * pad
+
+    def x(pos_in_amp: float) -> float:
+        return pad + w * max(0.0, min(1.0, pos_in_amp / amp))
+
+    f_rel = 0
+    f_len = f["len"]
+    r_rel = amp - r["len"]
+    rows = [
+        ("Forward", f_rel, f_len, F_COLOR, 64, f["seq"], f["tm"]),
+        ("Reverse", r_rel, r["len"], R_COLOR, 96, r["seq"], r["tm"]),
+    ]
+    if probe:
+        p_rel = max(0, probe["start"] - amp_start)
+        rows.append(("Probe", p_rel, probe["len"], P_COLOR, 80,
+                     probe["seq"], probe["tm"]))
+
+    p = [f'<svg viewBox="0 0 {width} {h}" width="100%" '
+         f'role="img" aria-label="primer binding map" '
+         f'style="font:13px ui-sans-serif,system-ui">']
+    # amplicon backbone
+    p.append(f'<rect x="{pad}" y="74" width="{w}" height="4" rx="2" '
+             f'fill="{RULE}"/>')
+    p.append(f'<text x="{pad}" y="24" fill="{MUTED}">Amplicon '
+             f'{amp} bp</text>')
+    # scale ticks
+    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+        tx = pad + w * frac
+        p.append(f'<line x1="{tx:.1f}" y1="118" x2="{tx:.1f}" y2="124" '
+                 f'stroke="{RULE}" stroke-width="2"/>')
+        p.append(f'<text x="{tx:.1f}" y="140" fill="{MUTED}" '
+                 f'text-anchor="middle">{int(amp * frac)}</text>')
+
+    for label, start, length, color, y, seq, tm in rows:
+        x0, x1 = x(start), x(start + length)
+        bw = max(6.0, x1 - x0)
+        p.append(f'<rect x="{x0:.1f}" y="{y}" width="{bw:.1f}" height="14" '
+                 f'rx="4" fill="{color}"/>')
+        # 2px surface ring keeps overlapping marks separable
+        p.append(f'<rect x="{x0:.1f}" y="{y}" width="{bw:.1f}" height="14" '
+                 f'rx="4" fill="none" stroke="var(--bg,#fff)" '
+                 f'stroke-width="2"/>')
+        anchor = "start" if x0 < width * 0.6 else "end"
+        lx = x0 + 2 if anchor == "start" else x1 - 2
+        ly = y - 5
+        p.append(f'<text x="{lx:.1f}" y="{ly}" fill="{INK}" '
+                 f'text-anchor="{anchor}">{_e(label)} '
+                 f'<tspan fill="{MUTED}">{length} nt, {tm} &#176;C</tspan>'
+                 f'</text>')
+    p.append("</svg>")
+    return "".join(p)
+
+
+def gel(sets: list[dict], width: int = 560) -> str:
+    """Simulated agarose gel. Conventional PCR only — a qPCR product is not
+    read on a gel, so the report does not draw one."""
+    ladder = [100, 200, 300, 500, 700, 1000, 1500, 3000]
+    sizes = [s["set"]["pair"]["amplicon_len"] for s in sets]
+    if not sizes:
+        return ""
+    lo = min(min(sizes), min(ladder))
+    hi = max(max(sizes), max(ladder))
+    top, bot, pad = 38, 300, 56
+    lane_w = 46
+
+    def y(size: int) -> float:
+        # migration is roughly linear in log(size), inverted
+        t = (math.log10(size) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
+        return bot - t * (bot - top)
+
+    n = len(sizes) + 1
+    w = max(width, pad * 2 + lane_w * n)
+    p = [f'<svg viewBox="0 0 {w} {bot + 40}" width="100%" role="img" '
+         f'aria-label="simulated gel" style="font:12px ui-sans-serif,system-ui">']
+    p.append(f'<rect x="{pad - 18}" y="{top - 20}" '
+             f'width="{lane_w * n + 24}" height="{bot - top + 46}" rx="6" '
+             f'fill="var(--box,#f5f5f5)"/>')
+    # ladder
+    lx = pad
+    p.append(f'<text x="{lx + lane_w / 2}" y="{top - 6}" fill="{MUTED}" '
+             f'text-anchor="middle">ladder</text>')
+    for b in ladder:
+        yy = y(b)
+        p.append(f'<rect x="{lx}" y="{yy:.1f}" width="{lane_w - 10}" '
+                 f'height="3" rx="1.5" fill="{MUTED}" opacity="0.55"/>')
+        p.append(f'<text x="{lx - 6}" y="{yy + 4:.1f}" fill="{MUTED}" '
+                 f'text-anchor="end">{b}</text>')
+    for i, size in enumerate(sizes, start=1):
+        x0 = pad + lane_w * i
+        yy = y(size)
+        p.append(f'<text x="{x0 + lane_w / 2 - 5}" y="{top - 6}" fill="{MUTED}" '
+                 f'text-anchor="middle">set {i}</text>')
+        p.append(f'<rect x="{x0}" y="{yy - 2:.1f}" width="{lane_w - 10}" '
+                 f'height="6" rx="3" fill="{F_COLOR}"/>')
+        p.append(f'<text x="{x0 + lane_w / 2 - 5}" y="{yy - 8:.1f}" '
+                 f'fill="{INK}" text-anchor="middle">{size}</text>')
+    p.append("</svg>")
+    return "".join(p)
+
+
+def coverage_bar(ev: dict, width: int = 560) -> str:
+    """Inclusivity and exclusivity as one compact row."""
+    inc = ev["inclusivity_pct"]
+    h = 46
+    p = [f'<svg viewBox="0 0 {width} {h}" width="100%" role="img" '
+         f'aria-label="coverage" style="font:12px ui-sans-serif,system-ui">']
+    bw = width - 150
+    p.append(f'<rect x="0" y="10" width="{bw}" height="10" rx="5" '
+             f'fill="{RULE}"/>')
+    p.append(f'<rect x="0" y="10" width="{bw * inc / 100:.1f}" height="10" '
+             f'rx="5" fill="{P_COLOR}"/>')
+    unit = ev.get("unit", "targets")
+    p.append(f'<text x="{bw + 10}" y="19" fill="{INK}">'
+             f'{ev["inclusivity_n"]}/{ev["inclusivity_total"]} {_e(unit)}</text>')
+    if ev["nontarget_total"]:
+        ok = ev["exclusivity_ok"]
+        msg = ("no cross-reaction" if ok
+               else f'amplifies {len(ev["nontarget_products"])} relative site(s)')
+        col = P_COLOR if ok else R_COLOR
+        p.append(f'<circle cx="5" cy="36" r="4" fill="{col}"/>')
+        p.append(f'<text x="16" y="40" fill="{MUTED}">{_e(msg)} '
+                 f'(of {ev["nontarget_total"]} genomes)</text>')
+    p.append("</svg>")
+    return "".join(p)
