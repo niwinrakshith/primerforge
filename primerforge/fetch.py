@@ -372,3 +372,26 @@ def virus_genomes(taxon: str | int, cache_dir: Path, limit: int = 20,
         for k, v in items:
             fh.write(f">{k}\n{v}\n")
     return out, len(items)
+
+
+def child_species(taxon: str | int, limit: int = 6) -> list[dict]:
+    """Species *inside* a genus or family, ranked by how well sequenced.
+
+    sibling_taxa walks up then across, which is right for finding what a
+    species must be distinguished from. For "which species of Campylobacter
+    did you mean?" the answer is one level down, not across.
+    """
+    me = resolve_taxon(taxon)
+    out = []
+    for child in me.get("children", []):
+        try:
+            c = resolve_taxon(child)
+        except FetchError:
+            continue
+        if not _is_real_species(c["organism_name"]):
+            continue
+        n = _assembly_count(c["tax_id"])
+        if n:
+            out.append((n, c))
+    out.sort(key=lambda x: -x[0])
+    return [c for _, c in out[:limit]]

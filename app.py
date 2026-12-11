@@ -8,9 +8,9 @@ from pathlib import Path
 
 import streamlit as st
 
-from primerforge import figures
+from primerforge import clarify, figures
 from primerforge.ispcr import BlastMissing, require_blast
-from primerforge.pipeline import Request, run
+from primerforge.pipeline import Request, run, run_panel
 from primerforge.prompt import parse, to_request
 from primerforge.report import csv_report, html_report, text_report
 
@@ -75,16 +75,58 @@ for c, (label, ex) in zip(cols, EXAMPLES):
 
 p = parse(st.session_state.prompt)
 st.markdown(f"**Understood as:** {p.summary()}")
-for u in p.uncertain:
-    st.caption(f"⚠️ {u}")
+
+CACHE = Path("cache/genomes")
+if st.session_state.get("_q_for") != st.session_state.prompt:
+    try:
+        st.session_state["_questions"] = clarify.questions_for(p, CACHE)
+    except Exception as exc:                                # noqa: BLE001
+        st.session_state["_questions"] = []
+        st.session_state["_q_error"] = str(exc)
+    st.session_state["_q_for"] = st.session_state.prompt
+    st.session_state["_answers"] = {}
+
+questions = st.session_state.get("_questions") or []
+answers = st.session_state.setdefault("_answers", {})
+
+if questions:
+    st.info("A few things would change the result. Anything you leave alone "
+            "uses the recommended option.", icon="\u2753")
+    for q in questions:
+        labels = [o.label for o in q.options]
+        if q.allow_other:
+            labels = labels + ["Other\u2026"]
+        idx = 0
+        if q.default is not None:
+            for k, o in enumerate(q.options):
+                if o.value == q.default:
+                    idx = k
+                    break
+        pick = st.radio(q.question, labels, index=idx, key=f"q_{q.key}",
+                        help=q.why or None)
+        if pick == "Other\u2026":
+            answers[q.key] = st.text_input("Your answer",
+                                           key=f"qo_{q.key}").strip()
+        else:
+            answers[q.key] = next(o.value for o in q.options
+                                  if o.label == pick)
+        detail = next((o.detail for o in q.options if o.label == pick), "")
+        if detail:
+            st.caption(detail)
+    p = clarify.apply_answers(p, answers)
+    st.markdown(f"**Now reads as:** {p.summary()}")
+else:
+    for u in p.uncertain:
+        st.caption(f"\u26a0\ufe0f {u}")
 
 # ---------------------------------------------------------------- overrides
 with st.expander("Settings"):
     c1, c2 = st.columns(2)
-    organism = c1.text_input("Organism or taxid", value=p.target or "")
+    organism = c1.text_input("Organism, gene family or taxid",
+                             value=p.target or (p.genes[0] if p.genes else ""))
     gene = c2.text_input(
-        "Gene (blank = find a region automatically)",
-        value="" if p.sequence else (p.gene or ""))
+        "Gene or genes, comma separated (blank = find a region)",
+        value="" if p.sequence else ", ".join(p.genes))
     mode = c1.selectbox(
         "Assay", ["qpcr", "conventional"],
         index=0 if p.mode == "qpcr" else 1,
@@ -106,6 +148,8 @@ with st.expander("Settings"):
              "Helicobacter pylori for a Campylobacter assay.")
     window = st.slider("Region scan window (bp)", 200, 800, 400, step=50,
                        help="Only used when no gene is given.")
+    host = st.text_input("Host to avoid amplifying (phage and virus assays)",
+                         value=p.host or "")
 
 seq_text = st.text_area(
     "Or paste a target sequence (FASTA or raw) — overrides the gene",
@@ -116,30 +160,50 @@ go = st.button("Design", type="primary", use_container_width=True)
 # ---------------------------------------------------------------- run
 if go:
     if not organism.strip():
-        st.error("Name an organism first.")
+        st.error("Name an organism, gene family or sequence first.")
         st.stop()
+
+    gene_list = [g.strip() for g in gene.split(",") if g.strip()]
+    cover_family, cover_pct = clarify.coverage_from_answers(answers)
 
     req = Request(
         target=organism.strip(),
-        gene=(seq_text.strip() or gene.strip() or None),
+        gene=(seq_text.strip() or (gene_list[0] if gene_list else None)),
         mode=mode,
+        kind=(p.kind or "auto"),
+        host=host.strip() or None,
         n_target_genomes=n_t,
         n_nontarget_species=n_r,
         extra_nontargets=[x.strip() for x in extra.split(",") if x.strip()],
         max_sets=sets,
         window=window,
+        cover_family=cover_family,
+        cover_target_pct=cover_pct,
     )
 
-    status = st.status("Working…", expanded=True)
-    lines: list[str] = []
+    status = st.status("Working\u2026", expanded=True)
 
     def progress(msg: str) -> None:
-        lines.append(msg)
         status.write(msg)
 
     t0 = time.time()
     try:
-        out = run(req, progress=progress)
+        groups = p.panels or ([{"name": "panel", "genes": gene_list}]
+                              if len(gene_list) > 1 else [])
+        if groups and not seq_text.strip():
+            outs = []
+            for grp in groups:
+                status.write(f"=== {grp['name']} ===")
+                spec = [{"name": g, "gene": g} for g in grp["genes"]]
+                o = run_panel(spec, req, progress=progress)
+                o["panel_name"] = grp["name"]
+                outs.append(o)
+            out = outs[0] if len(outs) == 1 else {
+                "ok": any(o.get("ok") for o in outs),
+                "is_multi": True, "panels": outs, "mode": req.mode,
+            }
+        else:
+            out = run(req, progress=progress)
     except Exception as e:                                  # noqa: BLE001
         status.update(label="Failed", state="error")
         st.error(str(e))
@@ -152,7 +216,69 @@ if go:
     st.session_state["last"] = out
 
 # ---------------------------------------------------------------- results
+def _render_panel(out) -> None:
+    """A panel is reported as one reaction, not as a list of designs."""
+    pc = out["panel"]
+    name = out.get("panel_name", "Panel")
+    st.subheader(f"{name} \u00b7 {pc['n_assays']} assays")
+    st.caption(f"{pc['n_oligos']} oligos, {pc['n_pairs_checked']} oligo pairs "
+               f"checked \u00b7 primer Tm {pc['tm']['min']}-{pc['tm']['max']} "
+               f"\u00b0C")
+    for v in pc["verdict"]:
+        st.markdown(f"- {v}")
+
+    for tube in pc["tubes"]:
+        with st.container(border=True):
+            st.markdown(f"**Tube {tube['tube']}**")
+            rows = []
+            for a in out["assays"]:
+                if a["name"] not in tube["assays"]:
+                    continue
+                chan = next((c["channel"] for c in (tube["channels"] or [])
+                             if c["assay"] == a["name"]), "")
+                rows.append({
+                    "Assay": a["name"], "Channel": chan,
+                    "Forward": a["forward"], "Reverse": a["reverse"],
+                    "Probe": a["probe"] or "",
+                    "Amplicon": a["amplicon_len"],
+                    "Coverage %": a["coverage_pct"],
+                })
+            st.dataframe(rows, hide_index=True, use_container_width=True)
+
+    if pc["cross_dimers"]:
+        st.warning(f"{len(pc['cross_dimers'])} cross-dimer(s) remain:")
+        for d in pc["cross_dimers"]:
+            st.markdown(f"- `{d['a']}` \u00d7 `{d['b']}` \u2014 {d['why']}")
+    else:
+        st.success("No cross-dimers between any pair of oligos.")
+
+    if out.get("failures"):
+        for f in out["failures"]:
+            st.error(f"{f['name']}: {f['error']}")
+
+    with st.expander("Log"):
+        st.code("\n".join(out.get("log", [])))
+
+
 out = st.session_state.get("last")
+if out and out.get("is_multi"):
+    for sub in out["panels"]:
+        if sub.get("ok"):
+            _render_panel(sub)
+        else:
+            st.error(sub.get("reason", "panel failed"))
+    st.caption(
+        "Specificity is reported only against the sequences tested. These "
+        "are candidate designs and have not been validated at the bench.")
+    st.stop()
+
+if out and out.get("is_panel"):
+    _render_panel(out)
+    st.caption(
+        "Specificity is reported only against the sequences tested. These "
+        "are candidate designs and have not been validated at the bench.")
+    st.stop()
+
 if out:
     if not out.get("ok"):
         st.warning(out.get("reason", "nothing passed"))

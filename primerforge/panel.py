@@ -38,6 +38,8 @@ class Assay:
     tm_p: float | None = None
     coverage_pct: float | None = None
     notes: list = field(default_factory=list)
+    alts: list = field(default_factory=list, repr=False)
+    group_total: int | None = None
 
     def oligos(self) -> list:
         out = [(f"{self.name}-F", self.forward), (f"{self.name}-R", self.reverse)]

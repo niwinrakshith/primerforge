@@ -49,6 +49,26 @@ STOP = {
     "simple", "fluorogenic", "hydrolysis", "taxid", "txid", "id",
 }
 
+AMR_PREFIX = ("bla", "mcr-", "van", "erm", "tet", "aac(", "aph(", "ant(",
+              "sul", "dfr", "qnr", "cfr", "cmy", "fos", "oqx", "mef", "msr")
+AMR_BARE = ("ndm", "kpc", "vim", "imp", "oxa", "ctx-m", "ctxm", "shv", "tem",
+            "ges", "spm", "gim", "sim", "cmy", "dha", "acc", "fox", "mox",
+            "per", "veb", "ampc", "mecа", "meca", "vana", "vanb", "mcr")
+
+
+def looks_like_amr(token: str) -> bool:
+    t = token.lower().replace(" ", "")
+    if any(t.startswith(p) for p in AMR_PREFIX):
+        return True
+    base = re.sub(r"[-_]?(like|family|fam|group|type)$", "", t)
+    return any(base.startswith(b) or base == b for b in AMR_BARE)
+
+
+# A panel header: "Enterobacteriaceae panel - a, b, c"
+PANEL_RE = re.compile(
+    r"(?:^|[.;,]|\bfor\b|\band\b|\s)\s*([A-Za-z][A-Za-z-]{2,25}"
+    r"(?:\s+[A-Za-z-]{2,25})?)\s+panel\s*[-:–]\s*([^.;\n]+)", re.I)
+
 # A binomial: Genus species. Also catches "E. coli" style abbreviations.
 BINOMIAL = re.compile(
     r"\b([A-Z][a-z]{2,}|[A-Z]\.)\s+([a-z]{3,})(?:\s+(subsp\.|var\.)\s+([a-z]{3,}))?")
@@ -66,6 +86,10 @@ EXCLUDE = re.compile(
 class Parsed:
     target: str | None = None
     gene: str | None = None
+    genes: list = field(default_factory=list)      # every gene named
+    panels: list = field(default_factory=list)     # [{"name", "genes"}]
+    kind: str | None = None                        # species|amr|virus|sequence
+    host: str | None = None
     mode: str = "qpcr"
     n_target_genomes: int | None = None
     n_nontarget_species: int | None = None
@@ -75,9 +99,20 @@ class Parsed:
     uncertain: list = field(default_factory=list)
 
     def summary(self) -> str:
-        bits = [f"organism **{self.target or '?'}**"]
+        bits = []
+        if self.kind == "amr":
+            bits.append("**resistance gene** target")
+        elif self.target:
+            bits.append(f"organism **{self.target}**")
+        else:
+            bits.append("organism **?**")
         if self.sequence:
             bits.append(f"a pasted sequence ({len(self.sequence)} bp)")
+        elif self.panels:
+            for p in self.panels:
+                bits.append(f"**{p['name']}**: " + ", ".join(p["genes"]))
+        elif len(self.genes) > 1:
+            bits.append("genes **" + "**, **".join(self.genes) + "**")
         elif self.gene:
             bits.append(f"gene **{self.gene}**")
         else:
@@ -157,12 +192,59 @@ def parse(text: str) -> Parsed:
         else:
             p.uncertain.append("no organism found")
 
+    if p.target and looks_like_amr(p.target):
+        # "qPCR for blaNDM" names a gene, not an organism
+        if p.target not in p.genes:
+            p.genes.insert(0, p.target)
+        p.target = None
+        p.kind = "amr"
     if p.target and p.target.islower() and not p.target.isdigit():
         # NCBI is case-insensitive; the report just reads better capitalised
         p.target = p.target[:1].upper() + p.target[1:]
 
-    # ---- gene
+    # ---- panels: "<name> panel - g1, g2, g3"
     if not p.sequence:
+        for m in PANEL_RE.finditer(t):
+            label = _clean_species(m.group(1))
+            words = [w for w in label.split() if w.lower() not in STOP]
+            label = " ".join(words) or label
+            items = [x.strip(" .") for x in re.split(r"[,/]| and ", m.group(2))
+                     if x.strip(" .")]
+            items = [x for x in items if x.lower() not in STOP and len(x) > 1]
+            if items:
+                p.panels.append({"name": label, "genes": items})
+                for g in items:
+                    if g not in p.genes:
+                        p.genes.append(g)
+
+    # ---- every gene-like token, not just the first
+    if not p.sequence:
+        seen = list(p.genes)
+        for pat in GENE_HINTS:
+            for mm in re.finditer(pat, t):
+                g = mm.group(1).strip()
+                if g.lower() in STOP or len(g) < 2:
+                    continue
+                if p.target and g.lower() in p.target.lower():
+                    continue
+                if g not in seen:
+                    seen.append(g)
+        # any resistance-gene token anywhere, in a list or not
+        for tok in re.split(r"[,;/]|\band\b|\s", t):
+            tok = tok.strip(" .,")
+            if tok and looks_like_amr(tok) and tok not in seen:
+                seen.append(tok)
+        p.genes = seen
+
+    if p.genes and any(looks_like_amr(g) for g in p.genes):
+        p.kind = "amr"
+        p.genes = [g for g in p.genes if looks_like_amr(g)] or p.genes
+        if p.panels:
+            for pl in p.panels:
+                pl["genes"] = [g for g in pl["genes"] if looks_like_amr(g)]
+            p.panels = [pl for pl in p.panels if pl["genes"]]
+
+    if not p.sequence and not p.genes:
         for pat in GENE_HINTS:
             for mm in re.finditer(pat, t):
                 g = mm.group(1).strip()
@@ -176,6 +258,8 @@ def parse(text: str) -> Parsed:
                 break
             if p.gene:
                 break
+    if p.genes and not p.gene:
+        p.gene = p.genes[0]
 
     # ---- numbers
     m = COUNT.search(t)
@@ -189,6 +273,26 @@ def parse(text: str) -> Parsed:
         lo, hi = int(m.group(1)), int(m.group(2))
         if lo < hi:
             p.amplicon = (lo, hi)
+
+    # ---- viruses and phages
+    vm = re.search(
+        r"\b([A-Z][A-Za-z]*(?:\s+[A-Za-z]+)*?\s+(?:phage|virus)"
+        r"(?:\s+[A-Za-z0-9-]{1,12})?)", t)
+    if vm and not p.kind:
+        name = _clean_species(vm.group(1))
+        # drop a trailing stop word picked up after the phage name
+        parts = name.split()
+        while parts and parts[-1].lower() in STOP:
+            parts.pop()
+        p.target = " ".join(parts)
+        p.kind = "virus"
+    elif re.search(r"\b(phage|virus|viridae|virales)\b", low) and not p.kind:
+        p.kind = "virus"
+
+    # ---- host, for phage and virus assays
+    hm = re.search(r"\bhost\s+(?:is\s+|of\s+)?([A-Z][a-z]+\s+[a-z]{3,})", t)
+    if hm:
+        p.host = _clean_species(hm.group(1))
 
     # ---- explicit exclusions
     for mm in EXCLUDE.finditer(t):
@@ -213,6 +317,10 @@ def to_request(p: Parsed, **overrides):
         mode=p.mode,
         extra_nontargets=list(p.extra_nontargets),
     )
+    if p.kind:
+        kw["kind"] = p.kind
+    if p.host:
+        kw["host"] = p.host
     if p.n_target_genomes:
         kw["n_target_genomes"] = p.n_target_genomes
     if p.n_nontarget_species is not None:

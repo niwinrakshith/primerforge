@@ -227,7 +227,8 @@ def run(req: Request, progress=None) -> dict:
     if (kind == "amr" and results and req.cover_family
             and results[0]["evaluation"]["inclusivity_pct"] < req.cover_target_pct):
         plan = [{"assay": 1, "set": results[0],
-                 "covers": set(results[0]["evaluation"]["target_genomes_hit"])}]
+                 "covers": set(results[0]["evaluation"]["target_genomes_hit"]),
+                 "alts": list(results[1:])}]
         covered = set(plan[0]["covers"])
         all_alleles = _allele_names(tgt)
         for n in range(2, req.max_assays + 1):
@@ -247,6 +248,7 @@ def run(req: Request, progress=None) -> dict:
             sd = design.design(sub.templates[0]["seq"], rules, req.mode,
                                max_sets=req.max_sets)
             best = None
+            group_cands = []
             for pset in sd["sets"]:
                 sev = ispcr.evaluate(pset, sdb, ndb, rules,
                                      n_targets=s_inc, n_nontargets=n_exc,
@@ -256,6 +258,7 @@ def run(req: Request, progress=None) -> dict:
                         "score": ispcr.score(sev, pset, rules),
                         "template": sub.templates[0]["desc"],
                         "region": sub.templates[0].get("meta")}
+                group_cands.append(cand)
                 if best is None or cand["score"] > best["score"]:
                     best = cand
             if best is None:
@@ -266,7 +269,8 @@ def run(req: Request, progress=None) -> dict:
                 say("  the next assay adds nothing; stopping")
                 break
             covered |= gained
-            plan.append({"assay": n, "set": best, "covers": gained})
+            plan.append({"assay": n, "set": best, "covers": gained,
+                         "alts": [c for c in group_cands if c is not best]})
             results.append(best)
         final_pct = round(100.0 * len(covered) / max(1, len(all_alleles)), 1)
         coverage_plan = {
@@ -281,7 +285,10 @@ def run(req: Request, progress=None) -> dict:
                         "covers": len(a["covers"]),
                         # the full result entry, so a panel can use every
                         # assay of the plan even after `results` is trimmed
-                        "entry": a["set"]} for a in plan],
+                        "entry": a["set"],
+                        # runner-ups designed for this same group of alleles,
+                        # so a panel can swap within the group, never across
+                        "alts": a.get("alts", [])} for a in plan],
             "uncovered": sorted(all_alleles - covered)[:40],
         }
         if len(plan) > 1:
@@ -378,12 +385,17 @@ def run_panel(targets_spec: list, base: Request, progress=None) -> dict:
                      if r["set"]["forward"]["seq"] == a["forward"]), None)
                 if sub is None:
                     continue
-                assays.append(panel_mod.assay_from_result(
+                asy = panel_mod.assay_from_result(
                     f"{name}.{a['assay']}", sub,
-                    coverage_pct=round(100.0 * a["covers"] / cp["total"], 1)))
+                    coverage_pct=round(100.0 * a["covers"] / cp["total"], 1))
+                asy.alts = a.get("alts", [])
+                asy.group_total = cp["total"]
+                assays.append(asy)
             say(f"  {name}: {cp['n_assays']} assays for {cp['pct']}% coverage")
         else:
-            assays.append(panel_mod.assay_from_result(name, out["results"][0]))
+            asy = panel_mod.assay_from_result(name, out["results"][0])
+            asy.alts = list(out["results"][1:])
+            assays.append(asy)
             ev = out["results"][0]["evaluation"]
             say(f"  {name}: 1 assay, {ev['inclusivity_pct']}% coverage")
 
@@ -446,18 +458,23 @@ def _reselect_for_dimers(assays: list, runs: list, check: dict,
         target = by_name.get(nm)
         if target is None:
             continue
-        base_name = nm.split(".")[0]
-        src = next((r for r in runs if r["name"] == base_name), None)
-        if src is None:
-            continue
-        alts = [r for r in src["result"]["results"]
+        # Alternatives must come from this assay's own design pool. A sub-assay
+        # of a split family covers one group of alleles; a runner-up from
+        # another group would silently leave this group uncovered.
+        alts = [r for r in getattr(target, "alts", [])
                 if r["set"]["forward"]["seq"] != target.forward]
         if not alts:
             continue
         others = [a for a in assays if a.name != nm]
+        taken = {(a.forward, a.reverse) for a in others}
         best = None
         for alt in alts:
             cand = panel_mod.assay_from_result(nm, alt)
+            if (cand.forward, cand.reverse) in taken:
+                continue                       # would duplicate another assay
+            if getattr(target, "group_total", None):
+                n_hit = alt["evaluation"]["inclusivity_n"]
+                cand.coverage_pct = round(100.0 * n_hit / target.group_total, 1)
             if (target.coverage_pct is not None
                     and cand.coverage_pct is not None
                     and cand.coverage_pct < target.coverage_pct - 2.0):
@@ -472,6 +489,9 @@ def _reselect_for_dimers(assays: list, runs: list, check: dict,
                        if not p["same_assay"]])
         if best[0] < current:
             idx = assays.index(target)
+            best[1].alts = [r for r in target.alts
+                            if r["set"]["forward"]["seq"] != best[1].forward]
+            best[1].group_total = getattr(target, "group_total", None)
             assays[idx] = best[1]
             by_name[nm] = best[1]
             say(f"  swapped {nm} for an alternative design "
