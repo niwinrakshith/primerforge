@@ -29,6 +29,7 @@ class Request:
     host: str | None = None           # for virus/phage, and AMR host check
     background_sequence: str | None = None   # pasted non-targets
     max_sets: int = 5
+    resolve_dimers: bool = True       # try alternative designs to clear a cross-dimer
     cover_family: bool = True         # split a diverse family across assays
     cover_target_pct: float = 95.0    # coverage to aim for
     max_assays: int = 4
@@ -277,7 +278,10 @@ def run(req: Request, progress=None) -> dict:
                         "forward": a["set"]["set"]["forward"]["seq"],
                         "reverse": a["set"]["set"]["reverse"]["seq"],
                         "probe": (a["set"]["set"].get("probe") or {}).get("seq"),
-                        "covers": len(a["covers"])} for a in plan],
+                        "covers": len(a["covers"]),
+                        # the full result entry, so a panel can use every
+                        # assay of the plan even after `results` is trimmed
+                        "entry": a["set"]} for a in plan],
             "uncovered": sorted(all_alleles - covered)[:40],
         }
         if len(plan) > 1:
@@ -323,3 +327,154 @@ def run(req: Request, progress=None) -> dict:
     }
     (run_dir / "result.json").write_text(json.dumps(out, indent=2, default=str))
     return out
+
+
+# ==========================================================================
+# Panels: several targets designed together and checked as one reaction
+# ==========================================================================
+def run_panel(targets_spec: list, base: Request, progress=None) -> dict:
+    """Design several targets and check whether they can share a tube.
+
+    targets_spec is a list of dicts: {"name", "gene", "target", "kind"}.
+    Each is designed on its own, then every oligo in the panel is checked
+    against every other.
+    """
+    from . import panel as panel_mod
+
+    log: list = []
+
+    def say(s: str) -> None:
+        log.append(s)
+        if progress:
+            progress(s)
+        else:
+            print(s, flush=True)
+
+    runs, assays, failures = [], [], []
+    for spec in targets_spec:
+        name = spec.get("name") or spec.get("gene") or spec.get("target")
+        say(f"--- designing {name}")
+        req = Request(**{**base.__dict__,
+                         "target": spec.get("target", base.target),
+                         "gene": spec.get("gene"),
+                         "kind": spec.get("kind", base.kind)})
+        try:
+            out = run(req, progress=say)
+        except Exception as e:                              # noqa: BLE001
+            say(f"  ! {name} failed: {e}")
+            failures.append({"name": name, "error": str(e)})
+            continue
+        if not out.get("ok"):
+            failures.append({"name": name, "error": out.get("reason")})
+            continue
+        runs.append({"name": name, "result": out})
+
+        cp = out.get("coverage_plan")
+        if cp and cp["n_assays"] > 1:
+            # a family split across assays contributes one assay per group
+            for a in cp["assays"]:
+                sub = a.get("entry") or next(
+                    (r for r in out["results"]
+                     if r["set"]["forward"]["seq"] == a["forward"]), None)
+                if sub is None:
+                    continue
+                assays.append(panel_mod.assay_from_result(
+                    f"{name}.{a['assay']}", sub,
+                    coverage_pct=round(100.0 * a["covers"] / cp["total"], 1)))
+            say(f"  {name}: {cp['n_assays']} assays for {cp['pct']}% coverage")
+        else:
+            assays.append(panel_mod.assay_from_result(name, out["results"][0]))
+            ev = out["results"][0]["evaluation"]
+            say(f"  {name}: 1 assay, {ev['inclusivity_pct']}% coverage")
+
+    if not assays:
+        return {"ok": False, "reason": "no assay could be designed",
+                "failures": failures, "log": log}
+
+    say(f"checking {len(assays)} assays as one panel")
+    check = panel_mod.evaluate_panel(assays, mode=base.mode)
+
+    # A cross-dimer is usually not inherent to the target: it is one unlucky
+    # pair of oligos. Before reporting an extra tube, try the runner-up
+    # designs for the offending assays and see if the conflict disappears.
+    if check["cross_dimers"] and base.resolve_dimers:
+        swapped = _reselect_for_dimers(assays, runs, check, base, say)
+        if swapped:
+            check2 = panel_mod.evaluate_panel(assays, mode=base.mode)
+            if len(check2["cross_dimers"]) < len(check["cross_dimers"]):
+                say(f"  resolved {len(check['cross_dimers']) - len(check2['cross_dimers'])}"
+                    " cross-dimer(s) by swapping in alternative designs")
+                check = check2
+            else:
+                say("  alternatives did not help; keeping the original designs")
+
+    for v in check["verdict"]:
+        say("  " + v)
+
+    return {
+        "ok": True,
+        "is_panel": True,
+        "mode": "qpcr" if base.mode.lower().startswith("q") else "conventional",
+        "assays": [a.__dict__ for a in assays],
+        "panel": check,
+        "runs": runs,
+        "failures": failures,
+        "log": log,
+    }
+
+
+def _reselect_for_dimers(assays: list, runs: list, check: dict,
+                         base: Request, say) -> bool:
+    """Swap an offending assay for one of its runner-up designs.
+
+    Keeps coverage: only candidates whose inclusivity is within 2 points of
+    the original are considered, so a dimer is never traded for a worse assay.
+    """
+    from . import panel as panel_mod
+
+    by_name = {a.name: a for a in assays}
+    offenders: dict = {}
+    for d in check["cross_dimers"]:
+        for side in ("a", "b"):
+            nm = d[side].rsplit("-", 1)[0]
+            offenders[nm] = offenders.get(nm, 0) + 1
+    if not offenders:
+        return False
+
+    changed = False
+    for nm in sorted(offenders, key=lambda k: -offenders[k]):
+        target = by_name.get(nm)
+        if target is None:
+            continue
+        base_name = nm.split(".")[0]
+        src = next((r for r in runs if r["name"] == base_name), None)
+        if src is None:
+            continue
+        alts = [r for r in src["result"]["results"]
+                if r["set"]["forward"]["seq"] != target.forward]
+        if not alts:
+            continue
+        others = [a for a in assays if a.name != nm]
+        best = None
+        for alt in alts:
+            cand = panel_mod.assay_from_result(nm, alt)
+            if (target.coverage_pct is not None
+                    and cand.coverage_pct is not None
+                    and cand.coverage_pct < target.coverage_pct - 2.0):
+                continue
+            probs = panel_mod.cross_check(others + [cand])["problems"]
+            n_cross = len([p for p in probs if not p["same_assay"]])
+            if best is None or n_cross < best[0]:
+                best = (n_cross, cand)
+        if best is None:
+            continue
+        current = len([p for p in panel_mod.cross_check(assays)["problems"]
+                       if not p["same_assay"]])
+        if best[0] < current:
+            idx = assays.index(target)
+            assays[idx] = best[1]
+            by_name[nm] = best[1]
+            say(f"  swapped {nm} for an alternative design "
+                f"({current} -> {best[0]} cross-dimers)")
+            changed = True
+    return changed
