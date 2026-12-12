@@ -141,6 +141,25 @@ def _consensus(seqs: list) -> str:
     return "".join(out)
 
 
+def _conservation(seqs: list) -> list:
+    """How conserved each column of the consensus is, 0-1.
+
+    Computed over alleles of the most common length, the same set the
+    consensus is built from. 1.0 means every allele has the consensus base
+    there; 0.53 means only 53% do, as at the column under the VIM probe
+    that this exists to catch.
+    """
+    from collections import Counter
+    lengths = Counter(len(s) for s in seqs)
+    modal = lengths.most_common(1)[0][0]
+    same = [s for s in seqs if len(s) == modal] or seqs
+    out = []
+    for i in range(modal):
+        col = Counter(s[i] for s in same if i < len(s))
+        out.append(round(col.most_common(1)[0][1] / max(1, sum(col.values())), 4))
+    return out
+
+
 def resolve_amr(gene: str, workdir: Path, cache: Path,
                 host_taxa: list | None = None,
                 n_host_genomes: int = 1,
@@ -195,7 +214,8 @@ def resolve_amr(gene: str, workdir: Path, cache: Path,
         "desc": (f"{key} consensus of {len(alleles)} alleles, {len(cons)} bp"
                  + (f" — {alleles[0]['desc']}" if alleles[0].get("desc") else "")),
         "seq": cons,
-        "meta": {"family": key, "n_alleles": len(alleles)},
+        "meta": {"family": key, "n_alleles": len(alleles),
+                 "conservation": _conservation(seqs)},
     }]
     t.notes.append(
         f"{key} is a mobile resistance gene, so the assay is judged by how many "
@@ -420,6 +440,7 @@ def subset_target(base: Target, allele_names: set, workdir: Path,
         "desc": f"{base.name} {tag}: consensus of {len(keep)} alleles, "
                 f"{len(cons)} bp",
         "seq": cons,
-        "meta": {"family": base.name, "n_alleles": len(keep), "subset": tag},
+        "meta": {"family": base.name, "n_alleles": len(keep), "subset": tag,
+                 "conservation": _conservation(list(keep.values()))},
     }]
     return t

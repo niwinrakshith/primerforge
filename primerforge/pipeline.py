@@ -59,6 +59,33 @@ def guess_kind(req: Request) -> str:
     return "species"
 
 
+def _design_masked(t: dict, rules, mode: str, max_sets: int, say=None):
+    """Design on a template, keeping oligos off variable columns.
+
+    Tries the strictest conservation threshold first and relaxes only if
+    nothing can be designed. Returns (design result, note or None).
+    """
+    cons = (t.get("meta") or {}).get("conservation")
+    if not cons:
+        return design.design(t["seq"], rules, mode, max_sets=max_sets), None
+    for thr in rules.mask_thresholds:
+        var = [i for i, c in enumerate(cons) if c < thr]
+        d = design.design(t["seq"], rules, mode, max_sets=max_sets,
+                          variable_positions=var)
+        if d["sets"]:
+            note = (f"{len(var)} variable positions (conserved in <{int(thr * 100)}% "
+                    "of alleles) kept free of primers and probe")
+            if say:
+                say("  " + note)
+            return d, note
+    d = design.design(t["seq"], rules, mode, max_sets=max_sets)
+    note = ("this family is too variable to keep every oligo off variable "
+            "positions; per-oligo mismatch counts below show the cost")
+    if say:
+        say("  " + note)
+    return d, note
+
+
 def _allele_names(tgt) -> set:
     src = tgt.include.get("alleles")
     if src is None:
@@ -196,8 +223,12 @@ def run(req: Request, progress=None) -> dict:
     say(f"in-silico PCR against {n_inc} {tgt.include_unit} and "
         f"{n_exc} {tgt.exclude_unit}")
     results, adjustments, gc_seen, explains = [], [], [], []
+    mask_notes: list = []
+    units = sorted(_allele_names(tgt)) if per_record else None
     for t in templates:
-        d = design.design(t["seq"], rules, req.mode, max_sets=req.max_sets)
+        d, note = _design_masked(t, rules, req.mode, req.max_sets, say)
+        if note and note not in mask_notes:
+            mask_notes.append(note)
         gc_seen.append(d["template_gc"])
         for a in d["adjustments"]:
             if a not in adjustments:
@@ -208,7 +239,8 @@ def run(req: Request, progress=None) -> dict:
         for pset in d["sets"]:
             ev = ispcr.evaluate(pset, tdb, ndb, rules,
                                 n_targets=n_inc, n_nontargets=n_exc,
-                                expected_size=pset["pair"]["amplicon_len"])
+                                expected_size=pset["pair"]["amplicon_len"],
+                                target_units=units)
             ev["unit"] = tgt.include_unit
             results.append({
                 "set": pset, "evaluation": ev,
@@ -245,14 +277,16 @@ def run(req: Request, progress=None) -> dict:
                 break
             sdb, s_inc = ispcr.build_db(sub.include, dbdir, f"targets_g{n}",
                                         per_record=True)
-            sd = design.design(sub.templates[0]["seq"], rules, req.mode,
-                               max_sets=req.max_sets)
+            sd, _ = _design_masked(sub.templates[0], rules, req.mode,
+                                   req.max_sets, say)
+            sub_units = sorted(_allele_names(sub))
             best = None
             group_cands = []
             for pset in sd["sets"]:
                 sev = ispcr.evaluate(pset, sdb, ndb, rules,
                                      n_targets=s_inc, n_nontargets=n_exc,
-                                     expected_size=pset["pair"]["amplicon_len"])
+                                     expected_size=pset["pair"]["amplicon_len"],
+                                     target_units=sub_units)
                 sev["unit"] = tgt.include_unit
                 cand = {"set": pset, "evaluation": sev,
                         "score": ispcr.score(sev, pset, rules),
@@ -317,7 +351,7 @@ def run(req: Request, progress=None) -> dict:
         "coverage_plan": coverage_plan,
         "template_gc": gc_seen[0] if gc_seen else None,
         "adjustments": adjustments,
-        "notes": tgt.notes,
+        "notes": tgt.notes + mask_notes,
         "mode": "qpcr" if req.mode.lower().startswith("q") else "conventional",
         "include_unit": tgt.include_unit,
         "exclude_unit": tgt.exclude_unit,
@@ -380,6 +414,9 @@ def run_panel(targets_spec: list, base: Request, progress=None) -> dict:
         if cp and cp["n_assays"] > 1:
             # a family split across assays contributes one assay per group
             for a in cp["assays"]:
+                if a["covers"] <= 0:
+                    say(f"  dropped {name}.{a['assay']}: detects nothing new")
+                    continue
                 sub = a.get("entry") or next(
                     (r for r in out["results"]
                      if r["set"]["forward"]["seq"] == a["forward"]), None)
@@ -409,13 +446,18 @@ def run_panel(targets_spec: list, base: Request, progress=None) -> dict:
     # A cross-dimer is usually not inherent to the target: it is one unlucky
     # pair of oligos. Before reporting an extra tube, try the runner-up
     # designs for the offending assays and see if the conflict disappears.
-    if check["cross_dimers"] and base.resolve_dimers:
+    # every cross-assay problem counts, including ones only avoided by an
+    # extra tube: fixing those is what saves the tube
+    def _n(c):
+        return len(c["cross_dimers"]) + len(c.get("separated", []))
+
+    if _n(check) and base.resolve_dimers:
         swapped = _reselect_for_dimers(assays, runs, check, base, say)
         if swapped:
             check2 = panel_mod.evaluate_panel(assays, mode=base.mode)
-            if len(check2["cross_dimers"]) < len(check["cross_dimers"]):
-                say(f"  resolved {len(check['cross_dimers']) - len(check2['cross_dimers'])}"
-                    " cross-dimer(s) by swapping in alternative designs")
+            if (_n(check2), len(check2["tubes"])) < (_n(check), len(check["tubes"])):
+                say(f"  resolved {_n(check) - _n(check2)} problem(s) by "
+                    "swapping in alternative designs")
                 check = check2
             else:
                 say("  alternatives did not help; keeping the original designs")
@@ -446,7 +488,7 @@ def _reselect_for_dimers(assays: list, runs: list, check: dict,
 
     by_name = {a.name: a for a in assays}
     offenders: dict = {}
-    for d in check["cross_dimers"]:
+    for d in check["cross_dimers"] + check.get("separated", []):
         for side in ("a", "b"):
             nm = d[side].rsplit("-", 1)[0]
             offenders[nm] = offenders.get(nm, 0) + 1
@@ -475,9 +517,11 @@ def _reselect_for_dimers(assays: list, runs: list, check: dict,
             if getattr(target, "group_total", None):
                 n_hit = alt["evaluation"]["inclusivity_n"]
                 cand.coverage_pct = round(100.0 * n_hit / target.group_total, 1)
-            if (target.coverage_pct is not None
-                    and cand.coverage_pct is not None
-                    and cand.coverage_pct < target.coverage_pct - 2.0):
+            # never trade detection for a cleaner tube: the replacement must
+            # detect at least as much as the assay it replaces, and something
+            if (cand.coverage_pct is None or cand.coverage_pct <= 0
+                    or (target.coverage_pct is not None
+                        and cand.coverage_pct < target.coverage_pct - 0.5)):
                 continue
             probs = panel_mod.cross_check(others + [cand])["problems"]
             n_cross = len([p for p in probs if not p["same_assay"]])

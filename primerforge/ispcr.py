@@ -96,15 +96,73 @@ def _blast(queries: dict[str, str], db: Path, rules: Rules) -> list[dict]:
     return hits
 
 
+# --------------------------------------------------------------------------
+# Thermodynamic binding
+#
+# Percent identity is the wrong measure of whether an oligo binds. A 22-mer
+# with one mismatch is 95.5% identical, and that one mismatch, in the middle
+# of a probe, drops its duplex Tm by ~5-6 C: enough to lose signal. So a site
+# is judged by the Tm of the duplex the oligo actually forms with it,
+# mismatches included, computed by Primer3's nearest-neighbour model.
+# --------------------------------------------------------------------------
+import primer3 as _p3
+
+THERMO = dict(mv_conc=50.0, dv_conc=3.0, dntp_conc=0.8, dna_conc=250.0)
+_COMP = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+_MISMATCH = {"A": "C", "C": "A", "G": "T", "T": "G", "N": "N"}
+
+
+def _rc(s: str) -> str:
+    return s.translate(_COMP)[::-1]
+
+
+def duplex_tm(oligo: str, site: str) -> float:
+    """Tm of oligo bound to the strand complementary to `site`.
+
+    `site` is written in the same sense as the oligo, so a perfect site is
+    identical to the oligo. Returns -100 when no duplex forms.
+    """
+    r = _p3.calc_heterodimer(oligo.upper(), _rc(site.upper()), **THERMO)
+    return round(r.tm, 1) if r.structure_found else -100.0
+
+
+def perfect_tm(oligo: str) -> float:
+    return duplex_tm(oligo, oligo)
+
+
+def _site_from_hit(h: dict) -> tuple[str | None, int]:
+    """Rebuild the full-length site an oligo sees, from a BLAST alignment.
+
+    BLAST stops an alignment before mismatched ends, so unaligned oligo bases
+    are filled in as mismatches rather than ignored. Returns (site, mismatches);
+    site is None when the alignment has gaps.
+    """
+    q, sq = h["qseq"].upper(), h["sseq"].upper()
+    if "-" in q or "-" in sq:
+        return None, 99
+    full = h["oligo"].upper()
+    lead = full[:h["qstart"] - 1]
+    tail = full[h["qend"]:]
+    site = ("".join(_MISMATCH.get(b, "N") for b in lead) + sq
+            + "".join(_MISMATCH.get(b, "N") for b in tail))
+    mm = sum(1 for a, b in zip(full, site) if a != b)
+    return site, mm
+
+
+def _thermo(h: dict) -> None:
+    """Attach site, mismatch count and duplex Tm to a hit, once."""
+    if "tm" in h:
+        return
+    site, mm = _site_from_hit(h)
+    h["site"], h["mm"] = site, mm
+    h["tm"] = duplex_tm(h["oligo"], site) if site else -100.0
+
+
 def _valid_binding(h: dict, rules: Rules, is_probe: bool = False) -> bool:
-    """Does this alignment represent a real binding site?
+    """Lenient rule, used for exclusivity only.
 
-    A primer only primes if its 3' end is matched: polymerase extends from
-    there, so a terminal mismatch kills it even when the rest is perfect.
-
-    A probe does not prime, it hybridises. Judging a probe by its 3' end is a
-    category error — that end carries the quencher. A probe is called bound on
-    identity and coverage alone.
+    When the question is "could this amplify a relative?", erring towards
+    yes is the safe side, so identity and coverage are enough.
     """
     if h["pident"] < rules.ispcr_min_identity:
         return False
@@ -112,23 +170,65 @@ def _valid_binding(h: dict, rules: Rules, is_probe: bool = False) -> bool:
         return (h["length"] / h["qlen"]) >= rules.ispcr_probe_min_coverage
     if h["length"] / h["qlen"] < rules.ispcr_min_coverage:
         return False
-    # the 3' end of the query must be inside the alignment and match exactly
     if h["qend"] < h["qlen"]:
         return False
     w = rules.ispcr_3p_window
-    if h["qseq"][-w:].upper() != h["sseq"][-w:].upper():
+    return h["qseq"][-w:].upper() == h["sseq"][-w:].upper()
+
+
+def _binds_strict(h: dict, rules: Rules, ref: dict) -> bool:
+    """Strict rule, used for inclusivity: will this oligo really work here?
+
+    Primer: its 3' end must match exactly (the polymerase extends from it),
+    and its duplex Tm may fall at most a few degrees below its perfect Tm.
+
+    Probe: it must stay bound above the primers, or it will not be in place
+    when the polymerase reaches it. Its 3' end does not matter — that end
+    carries the quencher, it is never extended.
+    """
+    _thermo(h)
+    if h["site"] is None:
         return False
-    return True
+    role = h["qseqid"]
+    if role == "P":
+        return h["tm"] >= ref["primer_max"] + rules.ispcr_probe_min_tm_over_primers
+    w = rules.ispcr_3p_window
+    if h["oligo"][-w:].upper() != h["site"][-w:]:
+        return False
+    return h["tm"] >= ref[role] - rules.ispcr_primer_max_tm_drop
 
 
 def amplicons(fwd: str, rev: str, db: Path, rules: Rules,
-              probe: str | None = None) -> dict:
-    """Find every product this primer pair would make in the database."""
+              probe: str | None = None, strict: bool = False) -> dict:
+    """Every product this primer pair would make in the database.
+
+    strict=True  judges each site by duplex Tm (inclusivity: does it work?)
+    strict=False judges by identity      (exclusivity: could it cross-react?)
+    """
     queries = {"F": fwd, "R": rev}
     if probe:
         queries["P"] = probe
-    hits = [h for h in _blast(queries, db, rules)
-            if _valid_binding(h, rules, is_probe=(h["qseqid"] == "P"))]
+    raw = _blast(queries, db, rules)
+    for h in raw:
+        h["oligo"] = queries[h["qseqid"]]
+
+    ref = {"F": perfect_tm(fwd), "R": perfect_tm(rev)}
+    ref["primer_max"] = max(ref["F"], ref["R"])
+
+    # best site of each oligo in each sequence, for the per-oligo report
+    best: dict = {}
+    if strict:
+        for h in raw:
+            _thermo(h)
+            k = (h["qseqid"], h["genome"])
+            if k not in best or h["tm"] > best[k]["tm"]:
+                best[k] = h
+
+    if strict:
+        hits = [h for h in raw if _binds_strict(h, rules, ref)]
+    else:
+        hits = [h for h in raw
+                if _valid_binding(h, rules, is_probe=(h["qseqid"] == "P"))]
 
     by_contig: dict[tuple, dict[str, list]] = {}
     for h in hits:
@@ -165,29 +265,82 @@ def amplicons(fwd: str, rev: str, db: Path, rules: Rules,
                     "same_primer_both_ends": f["qseqid"] == r["qseqid"],
                 })
     products.sort(key=lambda p: (p["genome"], p["start"]))
-    return {"products": products, "n_binding_sites": len(hits)}
+    return {"products": products, "n_binding_sites": len(hits),
+            "best_sites": best, "ref_tm": ref}
+
+
+def oligo_report(best: dict, units: list, queries: dict, rules: Rules,
+                 ref: dict) -> dict:
+    """Per oligo: in how many target sequences is it perfect, one mismatch
+    off, worse, or absent — and what those mismatches cost in Tm."""
+    out = {}
+    names = {"F": "forward", "R": "reverse", "P": "probe"}
+    for role, seq in queries.items():
+        ptm = perfect_tm(seq)
+        perfect = one = more = absent = works = 0
+        drops = []
+        for u in units:
+            h = best.get((role, u))
+            if h is None or h.get("site") is None:
+                absent += 1
+                continue
+            if h["mm"] == 0:
+                perfect += 1
+            elif h["mm"] == 1:
+                one += 1
+                drops.append(ptm - h["tm"])
+            else:
+                more += 1
+                drops.append(ptm - h["tm"])
+            if _binds_strict(h, rules, ref):
+                works += 1
+        out[names[role]] = {
+            "seq": seq, "perfect_tm": ptm,
+            "perfect": perfect, "one_mismatch": one,
+            "two_plus": more, "absent": absent, "binds": works,
+            "total": len(units),
+            "median_tm_drop": (round(sorted(drops)[len(drops) // 2], 1)
+                               if drops else 0.0),
+        }
+    return out
 
 
 def evaluate(pset: dict, target_db: Path, nontarget_db: Path | None,
              rules: Rules, n_targets: int, n_nontargets: int,
-             expected_size: int) -> dict:
-    """Inclusivity and exclusivity for one primer set."""
+             expected_size: int, target_units: list | None = None) -> dict:
+    """Inclusivity and exclusivity for one primer set.
+
+    A target counts as detected only if both primers bind well enough to
+    make the expected product AND, for qPCR, the probe binds inside it.
+    Without the probe there is no signal, so there is no detection.
+    """
     fwd = pset["forward"]["seq"]
     rev = pset["reverse"]["seq"]
     probe = (pset.get("probe") or {}).get("seq")
 
-    t = amplicons(fwd, rev, target_db, rules, probe)
+    t = amplicons(fwd, rev, target_db, rules, probe, strict=True)
     tol = max(10, int(0.2 * expected_size))
     on_size = [p for p in t["products"]
                if abs(p["size"] - expected_size) <= tol]
-    hit_genomes = {p["genome"] for p in on_size}
+    detected = [p for p in on_size if (not probe) or p["probe_binds"]]
+    hit_genomes = {p["genome"] for p in detected}
+    amplified = {p["genome"] for p in on_size}
     extra = [p for p in t["products"] if p not in on_size]
+
+    queries = {"F": fwd, "R": rev}
+    if probe:
+        queries["P"] = probe
+    units = target_units or sorted({k[1] for k in t["best_sites"]})
+    orep = oligo_report(t["best_sites"], units, queries, rules, t["ref_tm"])
 
     out = {
         "inclusivity_n": len(hit_genomes),
         "inclusivity_total": n_targets,
-        "inclusivity_pct": round(100.0 * len(hit_genomes) / n_targets, 1) if n_targets else 0.0,
+        "inclusivity_pct": (round(100.0 * len(hit_genomes) / n_targets, 1)
+                            if n_targets else 0.0),
         "target_genomes_hit": sorted(hit_genomes),
+        "amplified_without_probe": sorted(amplified - hit_genomes),
+        "oligos": orep,
         "off_target_in_targets": extra,
         "expected_size": expected_size,
         "observed_sizes": sorted({p["size"] for p in on_size}),
@@ -198,7 +351,7 @@ def evaluate(pset: dict, target_db: Path, nontarget_db: Path | None,
         "nontarget_total": n_nontargets,
     }
     if nontarget_db is not None and n_nontargets:
-        nt = amplicons(fwd, rev, nontarget_db, rules, probe)
+        nt = amplicons(fwd, rev, nontarget_db, rules, probe, strict=False)
         out["nontarget_products"] = nt["products"]
         out["exclusivity_ok"] = len(nt["products"]) == 0
     return out

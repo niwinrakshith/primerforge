@@ -71,6 +71,13 @@ def text_report(out: dict, top: int = 3) -> str:
             for nm, n, sizes in _group_nontarget(ev["nontarget_products"]):
                 sz = ", ".join(f"{x} bp" for x in sizes)
                 A(f"                {nm} - {sz}" + (f" x{n}" if n > 1 else ""))
+        for k, o in (ev.get("oligos") or {}).items():
+            A(f"  {k.capitalize():<11} : perfect {o['perfect']}/{o['total']}, "
+              f"1 mismatch {o['one_mismatch']}, 2+ {o['two_plus']}, "
+              f"binds well {o['binds']}/{o['total']}")
+        if ev.get("amplified_without_probe"):
+            A(f"  No signal   : {len(ev['amplified_without_probe'])} amplify but "
+              "the probe would not bind")
         if ev["off_target_in_targets"]:
             A(f"  Off-target  : {len(ev['off_target_in_targets'])} extra "
               f"product(s) inside target genomes")

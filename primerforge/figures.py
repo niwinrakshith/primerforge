@@ -152,6 +152,6 @@ def coverage_bar(ev: dict, width: int = 560) -> str:
         col = P_COLOR if ok else R_COLOR
         p.append(f'<circle cx="5" cy="36" r="4" fill="{col}"/>')
         p.append(f'<text x="16" y="40" fill="{MUTED}">{_e(msg)} '
-                 f'(of {ev["nontarget_total"]} genomes)</text>')
+                 f'(of {ev["nontarget_total"]} background sequences)</text>')
     p.append("</svg>")
     return "".join(p)

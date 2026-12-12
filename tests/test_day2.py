@@ -135,7 +135,7 @@ def test_reselection_uses_only_the_assays_own_pool():
     a2.alts = []
     assays = [a1, a2]
     check = panel.evaluate_panel(assays)
-    assert check["cross_dimers"]
+    assert check["cross_dimers"] or check["separated"]
     changed = _reselect_for_dimers(assays, [], check, None, lambda *_: None)
     assert changed
     assert assays[0].forward == good[0]

@@ -23,6 +23,11 @@ import primer3
 CHANNELS = ["FAM", "HEX/VIC", "Texas Red/ROX", "Cy5", "Cy5.5"]
 
 THERMO = dict(mv_conc=50.0, dv_conc=3.0, dntp_conc=0.8, dna_conc=250.0)
+_COMP = str.maketrans("ACGTacgt", "TGCAtgca")
+
+
+def _rc(s: str) -> str:
+    return s.translate(_COMP)[::-1]
 
 
 @dataclass
@@ -66,9 +71,32 @@ def dimer(a: str, b: str) -> dict:
     }
 
 
+def shared_run(a: str, b: str) -> int:
+    """Longest stretch two oligos share, read in the same direction.
+
+    Complementarity makes a dimer; identity makes competition. Two oligos
+    that share a long same-strand stretch bind the same site, so in one tube
+    they fight over it — and the cross-dimer check, which only looks for
+    complementarity, never sees it.
+    """
+    a, b = a.upper(), b.upper()
+    best = 0
+    prev = [0] * (len(b) + 1)
+    for i in range(1, len(a) + 1):
+        cur = [0] * (len(b) + 1)
+        for j in range(1, len(b) + 1):
+            if a[i - 1] == b[j - 1]:
+                cur[j] = prev[j - 1] + 1
+                if cur[j] > best:
+                    best = cur[j]
+        prev = cur
+    return best
+
+
 def cross_check(assays: list, dimer_tm_max: float = 45.0,
                 dimer_dg_min: float = -9.0,
-                end_dg_min: float = -6.0) -> dict:
+                end_dg_min: float = -6.0,
+                overlap_min: int = 12) -> dict:
     """Every oligo against every other. Returns the problem pairs."""
     oligos: list = []
     for a in assays:
@@ -82,6 +110,17 @@ def cross_check(assays: list, dimer_tm_max: float = 45.0,
             same_assay = n1.rsplit("-", 1)[0] == n2.rsplit("-", 1)[0]
             d = dimer(s1, s2)
             checked += 1
+            if not same_assay:
+                run = max(shared_run(s1, s2), shared_run(s1, _rc(s2)))
+                if run >= overlap_min:
+                    problems.append({
+                        "a": n1, "b": n2, "same_assay": False,
+                        "kind": "overlap",
+                        "why": (f"share {run} nt — compete for the same "
+                                "binding site"),
+                        "tm": None, "dg": None, "end_dg": None, "found": True,
+                    })
+                    continue
             if not d["found"]:
                 continue
             why = []
@@ -94,7 +133,7 @@ def cross_check(assays: list, dimer_tm_max: float = 45.0,
             if why:
                 problems.append({
                     "a": n1, "b": n2, "same_assay": same_assay,
-                    "why": "; ".join(why), **d,
+                    "kind": "dimer", "why": "; ".join(why), **d,
                 })
     problems.sort(key=lambda p: (p["dg"] if p["dg"] is not None else 0))
     return {"n_oligos": len(oligos), "n_pairs": checked, "problems": problems}
@@ -192,17 +231,28 @@ def evaluate_panel(assays: list, mode: str = "qpcr",
                 f"{c['a']} and {c['b']} differ by only {c['gap']} bp "
                 f"({c['sizes'][0]} vs {c['sizes'][1]}) — not separable on a gel.")
 
+    tube_of = {a.name: i for i, t in enumerate(tubes) for a in t}
     cross = [p for p in cc["problems"] if not p["same_assay"]]
-    if cross:
-        verdict.append(f"{len(cross)} cross-dimer(s) between assays, "
-                       "listed below.")
+    for p in cross:
+        ta = tube_of.get(p["a"].rsplit("-", 1)[0])
+        tb = tube_of.get(p["b"].rsplit("-", 1)[0])
+        p["same_tube"] = ta == tb
+    live = [p for p in cross if p["same_tube"]]
+    parted = [p for p in cross if not p["same_tube"]]
+    if live:
+        verdict.append(f"{len(live)} problem(s) remain inside a tube, listed "
+                       "below.")
+    if parted:
+        verdict.append(f"{len(parted)} problem(s) avoided by putting the "
+                       "assays in different tubes.")
     within = [p for p in cc["problems"] if p["same_assay"]]
 
     return {
         "n_assays": len(assays),
         "n_oligos": cc["n_oligos"],
         "n_pairs_checked": cc["n_pairs"],
-        "cross_dimers": cross,
+        "cross_dimers": live,
+        "separated": parted,
         "within_assay_dimers": within,
         "tm": tm,
         "sizes": sizes,
@@ -211,7 +261,7 @@ def evaluate_panel(assays: list, mode: str = "qpcr",
                    "channels": assign_channels(t) if mode == "qpcr" else None}
                   for i, t in enumerate(tubes)],
         "verdict": verdict,
-        "ok": len(tubes) == 1 and tm["ok"] and not cross
+        "ok": len(tubes) == 1 and tm["ok"] and not live
               and (sizes is None or sizes["ok"]),
     }
 

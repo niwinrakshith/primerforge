@@ -31,6 +31,12 @@ class Rules:
     ispcr_min_identity: float = 85.0         # % identity to call a primer bound
     ispcr_min_coverage: float = 0.80         # fraction of primer length aligned
     ispcr_probe_min_coverage: float = 0.90   # probes: no 3'-end rule, so stricter
+    # strict (inclusivity) binding, judged by duplex Tm with mismatches
+    ispcr_primer_max_tm_drop: float = 5.0    # primer may lose this much Tm
+    ispcr_probe_min_tm_over_primers: float = 3.0   # probe must stay this far above primers
+    # columns conserved in fewer than this fraction of alleles are kept free
+    # of oligos; relaxed step by step only if nothing can be designed
+    mask_thresholds: tuple = (0.95, 0.90, 0.80)
     ispcr_3p_window: int = 5                 # last N nt of 3' end must match exactly
     ispcr_max_amplicon: int = 3000           # pairing distance limit
     nontarget_warn_identity: float = 80.0    # flag non-target hits above this

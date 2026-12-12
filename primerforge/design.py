@@ -78,8 +78,29 @@ def _probe_checks(probe: str, probe_tm: float, p_tm_max: float, r: Rules) -> lis
     return bad
 
 
+MAX_REGIONS = 200        # Primer3's own limit on excluded intervals
+
+
+def _runs(positions: list, merge_gap: int = 0) -> list:
+    """[3,4,5,9] -> [[3,3],[9,1]]: Primer3's start,length form.
+
+    Runs separated by fewer than merge_gap clean positions are joined. With
+    merge_gap set to the shortest oligo length this loses nothing: no oligo
+    fits in a gap shorter than itself, so the merged region forbids exactly
+    the same placements.
+    """
+    out = []
+    for p in sorted(set(positions)):
+        if out and p - (out[-1][0] + out[-1][1]) < max(1, merge_gap):
+            out[-1][1] = p - out[-1][0] + 1
+        else:
+            out.append([p, 1])
+    return out
+
+
 def design(template: str, rules: Rules, mode: str,
-           max_sets: int = 10, target_region: tuple | None = None) -> dict:
+           max_sets: int = 10, target_region: tuple | None = None,
+           variable_positions: list | None = None) -> dict:
     """Design primer (and probe) sets on one template.
 
     Returns {'sets': [...], 'explain': {...}}. Sets failing a post-check carry
@@ -93,6 +114,23 @@ def design(template: str, rules: Rules, mode: str,
     if target_region:
         s, l = target_region
         seq_args["SEQUENCE_TARGET"] = [s, l]
+    if variable_positions:
+        # no primer and no probe may sit on a column that varies between
+        # alleles; the amplicon itself may span them
+        shortest = min(rules.primer_len[0], rules.probe_len[0])
+        runs = _runs([p for p in variable_positions if 0 <= p < len(template)],
+                     merge_gap=shortest)
+        if len(runs) > MAX_REGIONS:
+            # too variable to describe to Primer3: let the caller relax
+            return {"mode": mode, "sets": [], "n_considered": 0,
+                    "n_dropped": 0, "drop_reasons": ["too many variable regions"],
+                    "template_gc": 0.0, "masked_positions": len(variable_positions),
+                    "adjustments": [], "rules_used": rules.as_dict(),
+                    "explain": {"left": "", "right": "", "internal": "",
+                                "pair": "too many variable regions"}}
+        if runs:
+            seq_args["SEQUENCE_EXCLUDED_REGION"] = runs
+            seq_args["SEQUENCE_INTERNAL_EXCLUDED_REGION"] = runs
 
     res = primer3.bindings.design_primers(seq_args, _global_args(rules, mode))
 
@@ -165,6 +203,7 @@ def design(template: str, rules: Rules, mode: str,
     return {
         "mode": mode,
         "template_gc": round(template_gc(template), 1),
+        "masked_positions": len(variable_positions or []),
         "adjustments": adjustments,
         "rules_used": rules.as_dict(),
         "sets": sets,

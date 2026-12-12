@@ -238,19 +238,24 @@ def _render_panel(out) -> None:
                              if c["assay"] == a["name"]), "")
                 rows.append({
                     "Assay": a["name"], "Channel": chan,
+                    "Detects %": a["coverage_pct"],
                     "Forward": a["forward"], "Reverse": a["reverse"],
                     "Probe": a["probe"] or "",
                     "Amplicon": a["amplicon_len"],
-                    "Coverage %": a["coverage_pct"],
                 })
             st.dataframe(rows, hide_index=True, use_container_width=True)
 
     if pc["cross_dimers"]:
-        st.warning(f"{len(pc['cross_dimers'])} cross-dimer(s) remain:")
+        st.warning(f"{len(pc['cross_dimers'])} problem(s) remain inside a tube:")
         for d in pc["cross_dimers"]:
             st.markdown(f"- `{d['a']}` \u00d7 `{d['b']}` \u2014 {d['why']}")
     else:
-        st.success("No cross-dimers between any pair of oligos.")
+        st.success("No dimers or overlapping oligos inside any tube.")
+    if pc.get("separated"):
+        with st.expander(f"{len(pc['separated'])} problem(s) avoided by "
+                         "separate tubes"):
+            for d in pc["separated"]:
+                st.markdown(f"- `{d['a']}` \u00d7 `{d['b']}` \u2014 {d['why']}")
 
     if out.get("failures"):
         for f in out["failures"]:
@@ -339,6 +344,25 @@ if out:
 
             st.markdown(figures.binding_map(s_set), unsafe_allow_html=True)
             st.markdown(figures.coverage_bar(ev), unsafe_allow_html=True)
+
+            orep = ev.get("oligos")
+            if orep:
+                st.caption("How each oligo matches the target sequences "
+                           "(Tm drop = cost of the mismatches)")
+                st.dataframe([{
+                    "Oligo": k.capitalize(),
+                    "Perfect": f"{o['perfect']}/{o['total']}",
+                    "1 mismatch": o["one_mismatch"],
+                    "2+ mismatches": o["two_plus"],
+                    "Not found": o["absent"],
+                    "Binds well": f"{o['binds']}/{o['total']}",
+                    "Median Tm drop (\u00b0C)": o["median_tm_drop"],
+                } for k, o in orep.items()], hide_index=True,
+                    use_container_width=True)
+            if ev.get("amplified_without_probe"):
+                n_np = len(ev["amplified_without_probe"])
+                st.warning(f"{n_np} target(s) amplify but the probe would "
+                           "not bind: no signal, so not counted as detected.")
 
             if ev["nontarget_total"] and not ev["exclusivity_ok"]:
                 names: dict = {}
