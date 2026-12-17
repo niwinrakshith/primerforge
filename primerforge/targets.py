@@ -37,6 +37,7 @@ class Target:
     # exclusivity: everything that must not, as label -> fasta path
     exclude: dict = field(default_factory=dict)
     # how to phrase the two numbers in the report
+    groups: list = field(default_factory=list)      # allele groups, AMR only
     include_unit: str = "target genomes"
     exclude_unit: str = "non-target genomes"
     notes: list = field(default_factory=list)
@@ -141,6 +142,84 @@ def _consensus(seqs: list) -> str:
     return "".join(out)
 
 
+_GROUP_CACHE: dict = {}
+
+
+def _allele_number(name: str) -> int:
+    m = re.search(r"(\d+)$", name)
+    return int(m.group(1)) if m else 10 ** 9
+
+
+def allele_groups(family: str, alleles: list, k: int = 12,
+                  threshold: float = 0.6) -> list:
+    """Split a gene family into its natural groups.
+
+    Alleles are linked when they share more than `threshold` of their 12-mers
+    (single linkage). On blaCTX-M this recovers the five named groups — 1, 9,
+    2, 25 and 8 — plus a few hybrids; on blaVIM the VIM-2 and VIM-1 groups;
+    on blaOXA-48 the OXA-48 and OXA-181 groups. Families that are one group
+    (NDM, KPC, OXA-23) come back as one.
+
+    Each group is named after its lowest-numbered member of the family's own
+    kind, so "CTX-M-8 group" rather than "KLUG-1 group".
+    """
+    key = (family, len(alleles))
+    if key in _GROUP_CACHE:
+        return _GROUP_CACHE[key]
+    kmers = [{a["seq"][i:i + k] for i in range(len(a["seq"]) - k + 1)}
+             for a in alleles]
+    parent = list(range(len(alleles)))
+
+    def root(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i in range(len(alleles)):
+        for j in range(i + 1, len(alleles)):
+            if root(i) == root(j):
+                continue
+            a, b = kmers[i], kmers[j]
+            if a and b and len(a & b) / len(a | b) > threshold:
+                parent[root(i)] = root(j)
+
+    by_root: dict = {}
+    for i in range(len(alleles)):
+        by_root.setdefault(root(i), []).append(alleles[i]["allele"])
+
+    stem = family.replace("bla", "", 1).replace("_fam", "")
+    kind = (re.match(r"[A-Za-z]+", stem) or re.match(r".*", stem)).group(0)
+    out = []
+    for members in by_root.values():
+        own = [m for m in members if m.replace("bla", "", 1).startswith(kind)]
+        rep_name = min(own or members, key=_allele_number).replace("bla", "", 1)
+        out.append({"label": f"{rep_name} group", "members": sorted(members)})
+    out.sort(key=lambda g: -len(g["members"]))
+    _GROUP_CACHE[key] = out
+    return out
+
+
+def select_groups(groups: list, total: int, choice) -> list:
+    """Which groups an assay set must cover.
+
+    main  - groups holding at least 5% of the family's alleles (default)
+    top2  - the two largest groups
+    all   - every group, however small
+    list  - the groups named in it
+    """
+    if isinstance(choice, (list, tuple)):
+        want = {c.lower() for c in choice}
+        return [g for g in groups if g["label"].lower() in want
+                or g["label"].lower().replace(" group", "") in want]
+    if choice == "top2":
+        return groups[:2]
+    if choice == "all":
+        return list(groups)
+    return [g for g in groups if len(g["members"]) >= max(2, 0.05 * total)] \
+        or groups[:1]
+
+
 def _conservation(seqs: list) -> list:
     """How conserved each column of the consensus is, 0-1.
 
@@ -217,6 +296,7 @@ def resolve_amr(gene: str, workdir: Path, cache: Path,
         "meta": {"family": key, "n_alleles": len(alleles),
                  "conservation": _conservation(seqs)},
     }]
+    t.groups = allele_groups(key, alleles)
     t.notes.append(
         f"{key} is a mobile resistance gene, so the assay is judged by how many "
         f"of its {len(alleles)} known alleles amplify, not by which organism "

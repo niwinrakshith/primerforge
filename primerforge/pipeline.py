@@ -31,6 +31,7 @@ class Request:
     max_sets: int = 5
     resolve_dimers: bool = True       # try alternative designs to clear a cross-dimer
     cover_family: bool = True         # split a diverse family across assays
+    amr_groups: object = "main"       # main | top2 | all | [group labels]
     cover_target_pct: float = 95.0    # coverage to aim for
     max_assays: int = 4
     window: int = 400
@@ -256,7 +257,13 @@ def run(req: Request, progress=None) -> dict:
     # on exactly the alleles the best assay missed, and keep going until the
     # family is covered or the limit is reached.
     coverage_plan = None
+    group_plan = None
     if (kind == "amr" and results and req.cover_family
+            and len(getattr(tgt, "groups", []) or []) > 1):
+        coverage_plan, group_plan = _group_plan(
+            tgt, results, req, rules, run_dir, dbdir, tdb, ndb, n_exc,
+            units, say)
+    if (kind == "amr" and results and req.cover_family and group_plan is None
             and results[0]["evaluation"]["inclusivity_pct"] < req.cover_target_pct):
         plan = [{"assay": 1, "set": results[0],
                  "covers": set(results[0]["evaluation"]["target_genomes_hit"]),
@@ -349,6 +356,7 @@ def run(req: Request, progress=None) -> dict:
         "regions": regions,
         "region_note": region_note,
         "coverage_plan": coverage_plan,
+        "group_plan": group_plan,
         "template_gc": gc_seen[0] if gc_seen else None,
         "adjustments": adjustments,
         "notes": tgt.notes + mask_notes,
@@ -398,7 +406,9 @@ def run_panel(targets_spec: list, base: Request, progress=None) -> dict:
         req = Request(**{**base.__dict__,
                          "target": spec.get("target", base.target),
                          "gene": spec.get("gene"),
-                         "kind": spec.get("kind", base.kind)})
+                         "kind": spec.get("kind", base.kind),
+                         "amr_groups": spec.get("amr_groups",
+                                                base.amr_groups)})
         try:
             out = run(req, progress=say)
         except Exception as e:                              # noqa: BLE001
@@ -415,16 +425,29 @@ def run_panel(targets_spec: list, base: Request, progress=None) -> dict:
             # a family split across assays contributes one assay per group
             for a in cp["assays"]:
                 if a["covers"] <= 0:
-                    say(f"  dropped {name}.{a['assay']}: detects nothing new")
+                    say(f"  dropped {name}.{a.get('label') or a['assay']}: "
+                        "detects nothing new")
                     continue
                 sub = a.get("entry") or next(
                     (r for r in out["results"]
                      if r["set"]["forward"]["seq"] == a["forward"]), None)
                 if sub is None:
                     continue
+                tag = a.get("label") or a["assay"]
+                pct = round(100.0 * a["covers"] / cp["total"], 1)
+                gp_ = out.get("group_plan")
+                if gp_ and tag and tag != "pan":
+                    # a group assay is judged against the group(s) it is for
+                    sizes = {g["group"]: g["alleles"] for g in gp_["groups"]}
+                    row = next((r for r in gp_["assays"]
+                                if r["label"] == tag), None)
+                    scope = [f"{t} group" for t in tag.split("+")]
+                    if row and all(sc in sizes for sc in scope):
+                        hit = sum(row["by_group"].get(sc, 0) for sc in scope)
+                        size = sum(sizes[sc] for sc in scope)
+                        pct = round(100.0 * hit / max(1, size), 1)
                 asy = panel_mod.assay_from_result(
-                    f"{name}.{a['assay']}", sub,
-                    coverage_pct=round(100.0 * a["covers"] / cp["total"], 1))
+                    f"{name}.{tag}", sub, coverage_pct=pct)
                 asy.alts = a.get("alts", [])
                 asy.group_total = cp["total"]
                 assays.append(asy)
@@ -542,3 +565,198 @@ def _reselect_for_dimers(assays: list, runs: list, check: dict,
                 f"({current} -> {best[0]} cross-dimers)")
             changed = True
     return changed
+
+
+def _short_group(label: str) -> str:
+    """'CTX-M-1 group' -> 'CTX-M-1'"""
+    return label.replace(" group", "")
+
+
+def _group_plan(tgt, results, req, rules, run_dir, dbdir, tdb, ndb, n_exc,
+                units, say):
+    """Cover a gene family group by group.
+
+    One assay across the whole family is tried first, because when it covers
+    several groups (as one VIM assay covers the VIM-1 and VIM-2 groups) that
+    saves channels. Then every selected group it covers poorly gets an assay
+    designed on that group's own alleles. Designing on a consensus of mixed
+    groups gives a chimera that matches no group well; a group on its own is
+    highly conserved.
+
+    Every assay is then scored against every allele of the family, so the
+    report can say which groups each one detects.
+    """
+    groups = tgt.groups
+    all_units = set(units or [])
+    total = len(all_units)
+    chosen = select_groups_for(req, groups, total)
+    say("groups to cover: " + ", ".join(
+        f"{g['label']} ({len(g['members'])})" for g in chosen))
+
+    def by_group(detected: set) -> dict:
+        return {g["label"]: len(detected & set(g["members"])) for g in groups}
+
+    if not results:
+        return None, None
+    first = results[0]
+    plan = [{"entry": first, "alts": list(results[1:]),
+             "detected": set(first["evaluation"]["target_genomes_hit"])}]
+    covered = set(plan[0]["detected"])
+
+    for g in chosen:
+        members = set(g["members"])
+        have_n = len(covered & members)
+        have = have_n / max(1, len(members))
+        if have >= 0.98:
+            continue
+        say(f"  {g['label']}: {have * 100:.0f}% covered so far; trying a "
+            "design on this group alone")
+        try:
+            sub = targets.subset_target(tgt, members, run_dir,
+                                        _short_group(g["label"]))
+        except fetch.FetchError as e:
+            say(f"    skipped: {e}")
+            continue
+        sd, _ = _design_masked(sub.templates[0], rules, req.mode,
+                               req.max_sets, say)
+        cands = []
+        for pset in sd["sets"]:
+            ev = ispcr.evaluate(pset, tdb, ndb, rules, n_targets=total,
+                                n_nontargets=n_exc,
+                                expected_size=pset["pair"]["amplicon_len"],
+                                target_units=sorted(all_units))
+            ev["unit"] = tgt.include_unit
+            in_group = len(set(ev["target_genomes_hit"]) & members)
+            cands.append(({"set": pset, "evaluation": ev,
+                           "score": ispcr.score(ev, pset, rules),
+                           "template": sub.templates[0]["desc"],
+                           "region": sub.templates[0].get("meta")},
+                          in_group))
+        if not cands:
+            say(f"    no design possible for {g['label']}")
+            continue
+        # best = most of this group detected, then the usual score
+        cands.sort(key=lambda c: (-c[1], -c[0]["score"]))
+        best, best_in = cands[0]
+        det = set(best["evaluation"]["target_genomes_hit"])
+        # Swap: an existing assay that only serves this group (within the
+        # groups asked for) can be replaced by the group design if that
+        # covers more of the group. Same number of channels, better result.
+        chosen_now = set().union(*(set(x["members"]) for x in chosen))
+        old_cov = len(covered & chosen_now)
+        swap, swap_cov = None, -1
+        for p_ in plan:
+            others = set().union(*(q["detected"] for q in plan if q is not p_))
+            after = det | others
+            new_cov = len(after & chosen_now)
+            if (len(after & members) > have_n and new_cov >= old_cov
+                    and new_cov > swap_cov):
+                swap, swap_cov = p_, new_cov
+        if swap is not None:
+            say(f"    {g['label']}: group design reaches {best_in}/"
+                f"{len(members)}; replaces an assay that covered {have_n}")
+            plan.remove(swap)
+            if swap["entry"] in results:
+                results.remove(swap["entry"])
+            plan.append({"entry": best, "alts": [c[0] for c in cands[1:]],
+                         "detected": det, "group": g["label"]})
+            covered = set().union(*(q["detected"] for q in plan))
+            results.append(best)
+            continue
+        # Otherwise it costs a channel, so it must clearly beat what is
+        # already covered.
+        gain = len((covered | det) & members) - have_n
+        if gain < max(3, 0.05 * len(members)):
+            say(f"    {g['label']}: group design reaches {best_in}/"
+                f"{len(members)}, not enough gain over {have_n}; skipped")
+            continue
+        plan.append({"entry": best, "alts": [c[0] for c in cands[1:]],
+                     "detected": det, "group": g["label"]})
+        covered |= det
+        results.append(best)
+
+    # drop assays that no longer add anything within the chosen groups, so
+    # a family-wide assay made redundant by group assays gives back its tube
+    chosen_units = set().union(*(set(g["members"]) for g in chosen)) \
+        if chosen else set()
+    changed = True
+    while changed and len(plan) > 1:
+        changed = False
+        for a in sorted(plan, key=lambda x: (bool(x.get("group")),
+                                             len(x["detected"]))):
+            rest = set().union(*(b["detected"] for b in plan if b is not a))
+            if (a["detected"] & chosen_units) <= rest:
+                say(f"  dropped an assay made redundant by the group assays")
+                plan.remove(a)
+                if a["entry"] in results and a["entry"] is not results[0]:
+                    results.remove(a["entry"])
+                changed = True
+                break
+    covered = set().union(*(a["detected"] for a in plan))
+    if plan and plan[0]["entry"] is not results[0]:
+        # keep the first reported result in step with the plan
+        if plan[0]["entry"] in results:
+            results.remove(plan[0]["entry"])
+        results.insert(0, plan[0]["entry"])
+
+    # label every assay by the groups it detects well
+    sizes = {g["label"]: len(g["members"]) for g in groups}
+    chosen_labels = {g["label"] for g in chosen}
+    rows = []
+    for i, a in enumerate(plan, 1):
+        bg = by_group(a["detected"])
+        strong = [lab for lab, n in bg.items()
+                  if lab in chosen_labels and sizes[lab]
+                  and n / sizes[lab] >= 0.5]
+        if a.get("group") and len(strong) <= 1:
+            label = _short_group(a["group"])
+        elif len(strong) == 1:
+            label = _short_group(strong[0])
+        elif 1 < len(strong) <= 2:
+            label = "+".join(_short_group(x) for x in strong)
+        else:
+            label = "pan"
+        a["label"] = label
+        rows.append({
+            "assay": i, "label": label,
+            "forward": a["entry"]["set"]["forward"]["seq"],
+            "reverse": a["entry"]["set"]["reverse"]["seq"],
+            "probe": (a["entry"]["set"].get("probe") or {}).get("seq"),
+            "detects": len(a["detected"]),
+            "by_group": {lab: n for lab, n in bg.items() if n},
+        })
+
+    group_rows = []
+    for g in groups:
+        members = set(g["members"])
+        group_rows.append({
+            "group": g["label"], "alleles": len(members),
+            "selected": g in chosen,
+            "detected": len(covered & members),
+            "pct": round(100.0 * len(covered & members) / len(members), 1),
+        })
+
+    pct = round(100.0 * len(covered) / max(1, total), 1)
+    say(f"{len(plan)} assay(s) detect {len(covered)}/{total} ({pct}%)")
+    for r in group_rows:
+        mark = "" if r["selected"] else "  (not selected)"
+        say(f"  {r['group']}: {r['detected']}/{r['alleles']}{mark}")
+
+    coverage_plan = {
+        "n_assays": len(plan), "covered": len(covered), "total": total,
+        "pct": pct,
+        "assays": [{"assay": i, "label": a["label"],
+                    "forward": a["entry"]["set"]["forward"]["seq"],
+                    "reverse": a["entry"]["set"]["reverse"]["seq"],
+                    "probe": (a["entry"]["set"].get("probe") or {}).get("seq"),
+                    "covers": len(a["detected"]),
+                    "entry": a["entry"], "alts": a["alts"]}
+                   for i, a in enumerate(plan, 1)],
+        "uncovered": sorted(all_units - covered)[:40],
+    }
+    return coverage_plan, {"assays": rows, "groups": group_rows,
+                           "selection": req.amr_groups}
+
+
+def select_groups_for(req, groups, total):
+    return targets.select_groups(groups, total, req.amr_groups)

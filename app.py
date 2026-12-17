@@ -165,6 +165,7 @@ if go:
 
     gene_list = [g.strip() for g in gene.split(",") if g.strip()]
     cover_family, cover_pct = clarify.coverage_from_answers(answers)
+    group_choice = clarify.groups_from_answers(answers)
 
     req = Request(
         target=organism.strip(),
@@ -179,6 +180,7 @@ if go:
         window=window,
         cover_family=cover_family,
         cover_target_pct=cover_pct,
+        amr_groups=group_choice.get(gene_list[0] if gene_list else "", "main"),
     )
 
     status = st.status("Working\u2026", expanded=True)
@@ -194,7 +196,9 @@ if go:
             outs = []
             for grp in groups:
                 status.write(f"=== {grp['name']} ===")
-                spec = [{"name": g, "gene": g} for g in grp["genes"]]
+                spec = [{"name": g, "gene": g,
+                         "amr_groups": group_choice.get(g, "main")}
+                        for g in grp["genes"]]
                 o = run_panel(spec, req, progress=progress)
                 o["panel_name"] = grp["name"]
                 outs.append(o)
@@ -238,7 +242,7 @@ def _render_panel(out) -> None:
                              if c["assay"] == a["name"]), "")
                 rows.append({
                     "Assay": a["name"], "Channel": chan,
-                    "Detects %": a["coverage_pct"],
+                    "Detects % (of its target)": a["coverage_pct"],
                     "Forward": a["forward"], "Reverse": a["reverse"],
                     "Probe": a["probe"] or "",
                     "Amplicon": a["amplicon_len"],
@@ -303,6 +307,24 @@ if out:
 
     if out.get("region_note"):
         st.caption(out["region_note"])
+
+    gp = out.get("group_plan")
+    if gp:
+        cp = out["coverage_plan"]
+        st.markdown(f"**{cp['n_assays']} assay(s) detect {cp['covered']}/"
+                    f"{cp['total']} alleles ({cp['pct']}%)**")
+        st.dataframe([{
+            "Group": g["group"].replace(" group", ""),
+            "Alleles": g["alleles"],
+            "Detected": f"{g['detected']}/{g['alleles']}",
+            "Covered by choice": "yes" if g["selected"] else "not selected",
+        } for g in gp["groups"]], hide_index=True, use_container_width=True)
+        st.dataframe([{
+            "Assay": a["label"], "Forward": a["forward"],
+            "Reverse": a["reverse"], "Probe": a["probe"] or "",
+            "Detects": ", ".join(f"{k.replace(' group', '')} {v}"
+                                 for k, v in a["by_group"].items()),
+        } for a in gp["assays"]], hide_index=True, use_container_width=True)
 
     # downloads
     REPORTS.mkdir(exist_ok=True)

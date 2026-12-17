@@ -35,7 +35,8 @@ class Question:
 
 # --------------------------------------------------------------------------
 def _amr_counts(genes: list, cache: Path) -> dict:
-    """Allele counts per family, so the questions can quote real numbers."""
+    """Allele counts and natural groups per family, so the questions can
+    quote real numbers."""
     from . import targets
     out = {}
     try:
@@ -45,9 +46,48 @@ def _amr_counts(genes: list, cache: Path) -> dict:
         return out
     for g in genes:
         key, close = targets.find_amr_family(g, fams)
+        groups = targets.allele_groups(key, fams[key]) if key else []
         out[g] = {"family": key, "n": len(fams.get(key, [])) if key else 0,
-                  "suggestions": close}
+                  "suggestions": close, "groups": groups}
     return out
+
+
+def _group_question(gene: str, info: dict):
+    """Which natural groups of a family the assays should cover."""
+    from . import targets
+    groups, n = info["groups"], info["n"]
+    fam = info["family"].replace("bla", "", 1).replace("_fam", "")
+
+    def describe(sel):
+        covered = sum(len(g["members"]) for g in sel)
+        names = ", ".join(g["label"].replace(" group", "") for g in sel)
+        return names, covered
+
+    main = targets.select_groups(groups, n, "main")
+    top2 = targets.select_groups(groups, n, "top2")
+    allg = groups
+    opts = []
+    names, c = describe(main)
+    opts.append(Option(f"Main groups: {names}", "main",
+                       f"{len(main)} group(s), {c} of {n} alleles"))
+    if [g["label"] for g in top2] != [g["label"] for g in main]:
+        names, c = describe(top2)
+        opts.append(Option(f"Two largest: {names}", "top2",
+                           f"{c} of {n} alleles"))
+    if len(allg) > len(main):
+        small = len(allg) - len(main)
+        opts.append(Option(f"Every group, including {small} small one(s)",
+                           "all", f"all {n} alleles; small groups may each "
+                           "need their own assay"))
+    return Question(
+        key=f"groups:{gene}",
+        question=f"{fam} splits into {len(groups)} sequence groups. "
+                 "Which should the assays cover?",
+        why="Each group differs enough that it may need its own primers. "
+            "One assay covers several groups where it can; otherwise each "
+            "group gets its own, and its channel then also tells you the "
+            "group.",
+        options=opts, default="main")
 
 
 def questions_for(p, cache: Path, probe_data: bool = True) -> list:
@@ -143,26 +183,9 @@ def questions_for(p, cache: Path, probe_data: bool = True) -> list:
                              "catalogue. Which did you mean?",
                     options=[Option(s, s) for s in sug[:4]],
                     why="The catalogue groups alleles under one family name."))
-        big = {g: c for g, c in counts.items() if c["n"] >= 120}
-        if big:
-            names = ", ".join(f"{c['family']} ({c['n']} alleles)"
-                              for c in big.values())
-            qs.append(Question(
-                key="coverage",
-                question=f"How much allele coverage do you need? ({names})",
-                why="A large family spans several groups. One primer pair "
-                    "often reaches only half of it, so full coverage costs "
-                    "extra assays.",
-                options=[
-                    Option("Maximum", "98",
-                           "as many assays as it takes to reach ~98%"),
-                    Option("High (recommended)", "95",
-                           "usually 2-3 assays for a large family"),
-                    Option("Balanced", "90", "fewer assays, some variants missed"),
-                    Option("Single assay", "0",
-                           "one assay only; coverage reported as it falls"),
-                ],
-                default="95"))
+        for g, c in counts.items():
+            if c["family"] and len(c["groups"]) > 1:
+                qs.append(_group_question(g, c))
 
     # ---- several genes: panel or separate? --------------------------------
     if len(p.genes) > 1 and not p.panels:
@@ -231,3 +254,12 @@ def coverage_from_answers(answers: dict) -> tuple:
     if pct <= 0:
         return False, 95.0
     return True, pct
+
+
+def groups_from_answers(answers: dict) -> dict:
+    """{gene: 'main' | 'top2' | 'all'} from the group questions."""
+    out = {}
+    for k, v in (answers or {}).items():
+        if k.startswith("groups:") and v:
+            out[k.split(":", 1)[1]] = v
+    return out
