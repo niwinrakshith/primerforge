@@ -180,6 +180,11 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
   downloaded, so specificity against them is not checked in silico.
 - When NCBI holds few genomes of an organism, the coverage figure rests on
   few strains; the report warns when fewer than 10 were available.
+- Primers go to the most conserved positions of the target and are then
+  checked against relatives. They are not yet steered toward positions where
+  relatives differ, so for a gene conserved across a whole genus (18S in
+  *Plasmodium*) every candidate can cross-react. The report shows it; a
+  species-specific region needs a variable gene or a pasted region.
 - A marker shared across a species complex (IS6110 across the TB complex,
   18S across the ape Plasmodium) will amplify those relatives. The report
   says so; that is biology, not a design fault.
@@ -226,6 +231,19 @@ reports/                   HTML and CSV output
 | *K. pneumoniae* `rcsA`, qPCR | unknown | 3/3 targets, cross-reacts with *K. quasipneumoniae* |
 | *L. monocytogenes* `hly`, qPCR | specific | 3/3 targets, clean against 4 relatives |
 
+### Day 3: across organism types (strict in-silico PCR)
+
+| Target | Genomes | App's best set | Published assay, same genomes |
+|---|---|---|---|
+| *H. pylori* `glmM`, qPCR | 50 (26 countries) | **49/50 with IUPAC** (plain 45/50); probe lands on the classic Lu 1999 glmM site | — |
+| *Salmonella enterica* `invA`, conv. | 50 | **50/50**; also *S. bongori* (invA is genus-wide) | Rahn 1992: 49/50 |
+| *M. tuberculosis* IS6110, conv. | 50 (1–27 copies each) | 50/50; also TB-complex members, as expected | Eisenach 1990: 50/50 |
+| SARS-CoV-2 `N`, qPCR | 50 recent, 48 lineages | **50/50**, every oligo perfect; clean vs SARS-CoV-1 and other betacoronaviruses | CDC N1: 44/50 (probe C28311T mismatch in Omicron, forward primer mismatches); N2: 49/50 |
+| Phage T4 `major capsid protein`, qPCR | 8 (all in NCBI) | 8/8; also other T4-like phages | — |
+| *P. falciparum* 18S rRNA, qPCR | 25 (drafts included) | 25/25, but **also amplifies P. vivax, P. ovale** — see limits | — |
+| *Candida auris*, no gene | 30 (20 countries) | 30/30, clean vs 6 *Candidozyma* relatives | — |
+| CRO panels (regression) | catalogue alleles | unchanged; VIM now 93/97 with IUPAC (was 91/97) | — |
+
 The 16S case is the control. If a 16S assay came back "clean", the specificity
 check would be broken.
 
@@ -241,3 +259,13 @@ Worth knowing, because each would have produced quietly wrong output:
    "unclassified Campylobacter" — instead of *C. coli* and *C. lari*.
 4. **BLAST truncates a sequence id at the first space**, so non-target species
    names were being lost from the report.
+5. **A mismatch near an oligo's end was counted as several.** BLAST stops its
+   alignment before it, and the bases beyond were assumed mismatched. CDC N1
+   scored 1/50 instead of 44/50. Real flanking bases are now read from the
+   genome.
+6. **Every *Mycobacterium*, *Corynebacterium*, *Bifidobacterium* relative was
+   discarded**, because the junk-name filter matched "bacterium" inside the
+   genus name. TB got zero relatives.
+7. **"Klebsiella pneumoniae complex" was treated as a species**, and species
+   inside complexes were missed.
+8. **"Helicobacter glmM" was read as a species name** ("Helicobacter glm").
