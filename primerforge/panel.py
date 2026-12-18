@@ -61,6 +61,16 @@ def dimer(a: str, b: str) -> dict:
     is extendable, so the polymerase turns it into primer-dimer product that
     competes with the real target for the whole run.
     """
+    from .degenerate import expand, is_degenerate
+    if is_degenerate(a) or is_degenerate(b):
+        # a degenerate oligo is a mix: the worst pairing in the tube counts
+        worst = None
+        for va in expand(a, 16):
+            for vb in expand(b, 16):
+                d = dimer(va, vb)
+                if worst is None or (d["dg"] or 0) < (worst["dg"] or 0):
+                    worst = d
+        return worst
     any_d = primer3.calc_heterodimer(a, b, **THERMO)
     end_d = primer3.calc_end_stability(a, b, **THERMO)
     return {

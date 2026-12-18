@@ -24,7 +24,8 @@ CONV_WORDS = ("conventional", "endpoint", "end point", "end-point", "gel",
               "agarose")
 
 GENE_HINTS = (
-    r"\b([A-Za-z][A-Za-z0-9_'-]{1,19})\s+(?:gene|locus)\b",
+    r"\b(IS\d{3,5}|ITS\d?)\b",             # insertion sequences, rDNA spacer
+    r"\b([A-Za-z][A-Za-z0-9_'-]{0,19})\s+(?:gene|locus)\b",
     r"\b(?:gene|locus|target(?:ing)?|amplif\w+)\s+(?:the\s+)?"
     r"([A-Za-z][A-Za-z0-9_'-]{1,19})\b",
     r"\b([a-z]{3}[A-Z]\d*)\b",            # classic bacterial style: hipO, rcsA
@@ -71,7 +72,7 @@ PANEL_RE = re.compile(
 
 # A binomial: Genus species. Also catches "E. coli" style abbreviations.
 BINOMIAL = re.compile(
-    r"\b([A-Z][a-z]{2,}|[A-Z]\.)\s+([a-z]{3,})(?:\s+(subsp\.|var\.)\s+([a-z]{3,}))?")
+    r"\b([A-Z][a-z]{2,}|[A-Z]\.)\s+([a-z]{3,})\b(?:\s+(subsp\.|var\.)\s+([a-z]{3,}))?")
 GENUS_ONLY = re.compile(r"\b([A-Z][a-z]{4,})\b")
 TAXID = re.compile(r"\b(?:taxid|tax id|txid)[:\s]*(\d{2,8})\b", re.I)
 COUNT = re.compile(r"\b(\d{1,3})\s*(?:target\s+)?(?:genomes?|assemblies|strains?)\b", re.I)
@@ -80,6 +81,47 @@ AMPLICON = re.compile(r"\b(\d{2,4})\s*(?:to|-|–)\s*(\d{2,4})\s*(?:bp|base)\b",
 EXCLUDE = re.compile(
     r"\b(?:exclude|excluding|not|against|vs\.?|versus|distinguish(?:\s+from)?|"
     r"differentiate\s+from)\s+([A-Z][A-Za-z.\s]{3,60})", re.I)
+
+
+# A gene described in words: "major capsid protein", "urease subunit beta",
+# "18S ribosomal RNA", "shiga toxin". The phrase ends in a head noun.
+HEAD_NOUNS = (
+    "protein", "subunit", "toxin", "enterotoxin", "cytotoxin", "hemolysin",
+    "capsid", "glycoprotein", "nucleoprotein", "polymerase", "transposase",
+    "integrase", "terminase", "hemagglutinin", "neuraminidase", "adhesin",
+    "invasin", "urease", "synthase", "synthetase", "mutase", "hydrolase",
+    "reductase", "oxidase", "kinase", "lyase", "factor", "antigen", "envelope",
+    "spike", "porin", "flagellin", "fimbrin", "lipoprotein", "rrna",
+    "ribosomal rna", "polyprotein", "lysin", "endolysin", "holin", "tail fiber",
+    "portal", "helicase", "primase", "ligase", "protease", "peptidase",
+)
+_HEAD = "(?:" + "|".join(re.escape(h) for h in
+                         sorted(HEAD_NOUNS, key=len, reverse=True)) + ")"
+DESC_RE = re.compile(
+    r"\b((?:[a-z0-9][a-z0-9'-]*\s+){0,3}" + _HEAD + r"(?:\s+" + _HEAD + r")*"
+    r"(?:\s+(?:alpha|beta|gamma|delta|epsilon|\d{1,3}[a-z]?|[a-z]\d{1,3}))?)\b",
+    re.I)
+ACRONYM = re.compile(r"\b([A-Z]{2,}[A-Za-z]*(?:-[A-Za-z]+)*-\d+[A-Za-z]?)\b")
+PHAGE = re.compile(r"\b(?:phage\s+([A-Za-z0-9][A-Za-z0-9-]{0,14})|"
+                   r"([A-Za-z0-9][A-Za-z0-9-]{0,14})\s+(?:bacterio)?phage)\b", re.I)
+
+
+def _description(text: str, organism: str | None) -> str | None:
+    """Longest gene description in the text, without filler words."""
+    best = None
+    org = {w.lower().strip(".") for w in (organism or "").split()}
+    for m in DESC_RE.finditer(text):
+        words = m.group(1).split()
+        while words and (words[0].lower() in STOP or words[0].lower() in org
+                         or words[0].lower() in ("of", "in", "from", "on", "virus",
+                                                 "phage", "bacteriophage", "a", "b")):
+            words.pop(0)
+        phrase = " ".join(words)
+        if not phrase or phrase.lower() in STOP:
+            continue
+        if best is None or len(phrase) > len(best):
+            best = phrase
+    return best
 
 
 @dataclass
@@ -122,6 +164,10 @@ class Parsed:
         if self.extra_nontargets:
             bits.append("also excluding " + ", ".join(self.extra_nontargets))
         return "; ".join(bits)
+
+
+def _words(name: str) -> set:
+    return {w.lower().strip(".") for w in re.split(r"[\s-]+", name or "") if w}
 
 
 def _clean_species(s: str) -> str:
@@ -174,6 +220,17 @@ def parse(text: str) -> Parsed:
             p.target = cand
             break
         if not p.target:
+            pm = PHAGE.search(t)
+            if pm:
+                core = pm.group(1) or pm.group(2)
+                if core.lower() not in STOP:
+                    p.target = f"{core} phage"
+                    p.kind = "virus"
+        if not p.target:
+            am = ACRONYM.search(t)
+            if am:
+                p.target = am.group(1)
+        if not p.target:
             for mm in GENUS_ONLY.finditer(t):
                 if mm.group(1).lower() in STOP:
                     continue
@@ -223,9 +280,9 @@ def parse(text: str) -> Parsed:
         for pat in GENE_HINTS:
             for mm in re.finditer(pat, t):
                 g = mm.group(1).strip()
-                if g.lower() in STOP or len(g) < 2:
+                if g.lower() in STOP or (len(g) < 2 and not g.isupper()):
                     continue
-                if p.target and g.lower() in p.target.lower():
+                if p.target and g.lower() in _words(p.target):
                     continue
                 if g not in seen:
                     seen.append(g)
@@ -244,15 +301,24 @@ def parse(text: str) -> Parsed:
                 pl["genes"] = [g for g in pl["genes"] if looks_like_amr(g)]
             p.panels = [pl for pl in p.panels if pl["genes"]]
 
+    if not p.sequence and p.kind != "amr":
+        desc = _description(t, p.target)
+        if desc and (not p.genes or all(g.lower() in desc.lower()
+                                        or desc.lower().startswith(g.lower())
+                                        for g in p.genes)):
+            # "urease subunit beta" beats the single word "urease"
+            p.genes = [desc]
+            p.gene = desc
+
     if not p.sequence and not p.genes:
         for pat in GENE_HINTS:
             for mm in re.finditer(pat, t):
                 g = mm.group(1).strip()
                 if g.lower() in STOP:
                     continue
-                if p.target and g.lower() in p.target.lower():
+                if p.target and g.lower() in _words(p.target):
                     continue
-                if len(g) < 2:
+                if len(g) < 2 and not g.isupper():
                     continue
                 p.gene = g
                 break
@@ -264,7 +330,7 @@ def parse(text: str) -> Parsed:
     # ---- numbers
     m = COUNT.search(t)
     if m:
-        p.n_target_genomes = max(1, min(40, int(m.group(1))))
+        p.n_target_genomes = max(1, min(50, int(m.group(1))))
     m = RELATIVES.search(t)
     if m:
         p.n_nontarget_species = max(0, min(20, int(m.group(1))))
@@ -275,10 +341,12 @@ def parse(text: str) -> Parsed:
             p.amplicon = (lo, hi)
 
     # ---- viruses and phages
+    # the optional token after "virus" must look like a type or strain
+    # ("virus 1", "virus H1N1", "phage T4"), not the next word of the request
     vm = re.search(
         r"\b([A-Z][A-Za-z]*(?:\s+[A-Za-z]+)*?\s+(?:phage|virus)"
-        r"(?:\s+[A-Za-z0-9-]{1,12})?)", t)
-    if vm and not p.kind:
+        r"(?:\s+(?=[A-Za-z0-9-]*[0-9A-Z])[A-Za-z0-9-]{1,12})?)", t)
+    if vm and not p.kind and not ACRONYM.search(t):
         name = _clean_species(vm.group(1))
         # drop a trailing stop word picked up after the phage name
         parts = name.split()
@@ -288,6 +356,17 @@ def parse(text: str) -> Parsed:
         p.kind = "virus"
     elif re.search(r"\b(phage|virus|viridae|virales)\b", low) and not p.kind:
         p.kind = "virus"
+
+    # a description may have picked up the tail of the organism name
+    # ("Dengue virus 2 envelope protein" -> "envelope protein")
+    if p.target and p.gene and " " in p.gene:
+        tw = _words(p.target)
+        ws = p.gene.split()
+        while len(ws) > 1 and ws[0].lower().strip(".") in tw:
+            ws.pop(0)
+        new_gene = " ".join(ws)
+        p.genes = [new_gene if g == p.gene else g for g in p.genes]
+        p.gene = new_gene
 
     # ---- host, for phage and virus assays
     hm = re.search(r"\bhost\s+(?:is\s+|of\s+)?([A-Z][a-z]+\s+[a-z]{3,})", t)
@@ -323,6 +402,7 @@ def to_request(p: Parsed, **overrides):
         kw["host"] = p.host
     if p.n_target_genomes:
         kw["n_target_genomes"] = p.n_target_genomes
+        kw["n_genomes"] = max(3, min(50, p.n_target_genomes))
     if p.n_nontarget_species is not None:
         kw["n_nontarget_species"] = p.n_nontarget_species
     kw.update({k: v for k, v in overrides.items() if v is not None})

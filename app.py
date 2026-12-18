@@ -21,14 +21,14 @@ REPORTS = Path("reports")
 RUNS = Path("runs")
 
 EXAMPLES = [
-    ("Named gene, qPCR",
-     "qPCR with probe for Campylobacter jejuni, hipO gene"),
-    ("Named gene, gel",
-     "conventional PCR for Klebsiella pneumoniae, rcsA gene"),
-    ("Exclude a relative",
-     "qPCR assay specific to Listeria monocytogenes, exclude Listeria innocua"),
+    ("Bacterial gene",
+     "qPCR for Helicobacter pylori glmM gene"),
+    ("Gene by description",
+     "conventional PCR for the urease gene of H. pylori"),
+    ("Virus",
+     "qPCR for SARS-CoV-2 N gene"),
     ("No gene \u2014 find one",
-     "qPCR for Campylobacter jejuni"),
+     "qPCR for Candida auris"),
 ]
 
 st.markdown("""
@@ -69,7 +69,7 @@ st.text_area(
 
 cols = st.columns(len(EXAMPLES))
 for c, (label, ex) in zip(cols, EXAMPLES):
-    if c.button(label, use_container_width=True, help=ex):
+    if c.button(label, width="stretch", help=ex):
         st.session_state.prompt = ex
         st.rerun()
 
@@ -133,9 +133,10 @@ with st.expander("Settings"):
         format_func=lambda m: ("qPCR with probe" if m == "qpcr"
                                else "Conventional PCR"))
     sets = c2.slider("Candidate sets", 1, 10, 5)
-    n_t = c1.slider("Target genomes", 1, 20, p.n_target_genomes or 5,
-                    help="More genomes is a stronger inclusivity test and a "
-                         "slower first run.")
+    n_t = c1.slider("Target genomes", 3, 50, min(50, p.n_target_genomes or 50),
+                    help="Picked to spread across countries, years and "
+                         "studies. More is a stronger inclusivity test; large "
+                         "genomes are capped by download size.")
     n_r = c2.slider("Close relatives as non-targets", 0, 15,
                     p.n_nontarget_species if p.n_nontarget_species is not None
                     else 6,
@@ -150,12 +151,20 @@ with st.expander("Settings"):
                        help="Only used when no gene is given.")
     host = st.text_input("Host to avoid amplifying (phage and virus assays)",
                          value=p.host or "")
+    DEG = {"auto": "When needed (coverage below 95%)", "never": "Never",
+           "always": "Always try"}
+    degen = c1.selectbox("IUPAC degenerate bases", list(DEG),
+                         format_func=DEG.get,
+                         help="Degenerate bases are added only at positions "
+                              "where real variants sit (seen in 2+ sequences), "
+                              "never in the last 5 nt of a primer's 3' end, "
+                              "at most 3 per primer (8-fold) and 1 in the probe.")
 
 seq_text = st.text_area(
     "Or paste a target sequence (FASTA or raw) — overrides the gene",
     value=p.sequence or "", height=80)
 
-go = st.button("Design", type="primary", use_container_width=True)
+go = st.button("Design", type="primary", width="stretch")
 
 # ---------------------------------------------------------------- run
 if go:
@@ -173,7 +182,9 @@ if go:
         mode=mode,
         kind=(p.kind or "auto"),
         host=host.strip() or None,
-        n_target_genomes=n_t,
+        n_target_genomes=min(n_t, 20),
+        n_genomes=n_t,
+        degenerate=degen,
         n_nontarget_species=n_r,
         extra_nontargets=[x.strip() for x in extra.split(",") if x.strip()],
         max_sets=sets,
@@ -218,6 +229,27 @@ if go:
     status.update(label=f"Done in {time.time() - t0:.0f}s", state="complete",
                   expanded=False)
     st.session_state["last"] = out
+    st.session_state["last_req"] = dict(req.__dict__)
+
+
+def _run_with_choice(choice: str) -> None:
+    """Re-run the last request with the gene the user picked."""
+    kw = dict(st.session_state["last_req"])
+    kw["gene_choice"] = choice
+    req2 = Request(**kw)
+    status = st.status("Working\u2026", expanded=True)
+    t1 = time.time()
+    try:
+        o = run(req2, progress=lambda m: status.write(m))
+    except Exception as e:                                  # noqa: BLE001
+        status.update(label="Failed", state="error")
+        st.error(str(e))
+        st.stop()
+    status.update(label=f"Done in {time.time() - t1:.0f}s", state="complete",
+                  expanded=False)
+    st.session_state["last"] = o
+    st.session_state["last_req"] = dict(req2.__dict__)
+    st.rerun()
 
 # ---------------------------------------------------------------- results
 def _render_panel(out) -> None:
@@ -247,7 +279,7 @@ def _render_panel(out) -> None:
                     "Probe": a["probe"] or "",
                     "Amplicon": a["amplicon_len"],
                 })
-            st.dataframe(rows, hide_index=True, use_container_width=True)
+            st.dataframe(rows, hide_index=True, width="stretch")
 
     if pc["cross_dimers"]:
         st.warning(f"{len(pc['cross_dimers'])} problem(s) remain inside a tube:")
@@ -288,6 +320,30 @@ if out and out.get("is_panel"):
         "are candidate designs and have not been validated at the bench.")
     st.stop()
 
+if out and out.get("needs_choice"):
+    cands = out.get("candidates") or []
+    st.warning(f"**{out['reason']}.** Which one do you want?", icon="\u2753")
+    labels = []
+    for c in cands:
+        bits = [c["key"]]
+        if c["product"] and c["product"] != c["key"]:
+            bits.append(c["product"])
+        extra_bits = f"{c['length']} bp"
+        if c["copies"] > 1:
+            extra_bits += f", {c['copies']} copies"
+        sep = " \u2014 "
+        labels.append(f"{sep.join(bits)} ({extra_bits})")
+    labels.append("Other\u2026")
+    pick = st.radio(f"Genes in the {out['organism']} annotation", labels,
+                    key="gene_pick")
+    if pick == "Other\u2026":
+        choice = st.text_input("Gene name or locus tag", key="gene_other").strip()
+    else:
+        choice = cands[labels.index(pick)]["key"]
+    if st.button("Design with this gene", type="primary", width="stretch") and choice:
+        _run_with_choice(choice)
+    st.stop()
+
 if out:
     if not out.get("ok"):
         st.warning(out.get("reason", "nothing passed"))
@@ -298,9 +354,24 @@ if out:
     st.subheader(out["organism"])
     st.caption(
         f"{out['mode']} · {out['template']} · {out['template_gc']}% GC "
-        f"· tested against {len(out['target_genomes'])} target and "
-        f"{len(out['nontarget_genomes'])} non-target genomes "
+        f"· tested against {out.get('n_include', len(out['target_genomes']))} "
+        f"{out.get('include_unit', 'target genomes')} and "
+        f"{out.get('n_exclude', len(out['nontarget_genomes']))} "
+        f"{out.get('exclude_unit', 'non-target genomes')} "
         f"· {out['seconds']}s")
+    for n_ in out.get("notes", []):
+        st.caption("\u2022 " + n_)
+
+    plain_best = max((r["evaluation"]["inclusivity_pct"] for r in out["results"]
+                      if not r.get("degenerate")), default=None)
+    deg_best = max((r["evaluation"]["inclusivity_pct"] for r in out["results"]
+                    if r.get("degenerate")), default=None)
+    if deg_best is not None:
+        st.info(f"Plain primers reach **{plain_best}%** of "
+                f"{out.get('include_unit', 'targets')}; with IUPAC degenerate "
+                f"bases **{deg_best}%**. Both are listed below so you can "
+                "choose. A degenerate primer is a mix: each exact variant is a "
+                "fraction of the total concentration.", icon="\U0001f9ec")
 
     for adj in out["adjustments"]:
         st.info(f"Rule adjusted: {adj}", icon="⚙️")
@@ -318,13 +389,13 @@ if out:
             "Alleles": g["alleles"],
             "Detected": f"{g['detected']}/{g['alleles']}",
             "Covered by choice": "yes" if g["selected"] else "not selected",
-        } for g in gp["groups"]], hide_index=True, use_container_width=True)
+        } for g in gp["groups"]], hide_index=True, width="stretch")
         st.dataframe([{
             "Assay": a["label"], "Forward": a["forward"],
             "Reverse": a["reverse"], "Probe": a["probe"] or "",
             "Detects": ", ".join(f"{k.replace(' group', '')} {v}"
                                  for k, v in a["by_group"].items()),
-        } for a in gp["assays"]], hide_index=True, use_container_width=True)
+        } for a in gp["assays"]], hide_index=True, width="stretch")
 
     # downloads
     REPORTS.mkdir(exist_ok=True)
@@ -334,23 +405,29 @@ if out:
     cp = csv_report(out, REPORTS / f"{safe}.csv")
     d1, d2, d3 = st.columns(3)
     d1.download_button("HTML report", hp.read_bytes(), file_name=hp.name,
-                       mime="text/html", use_container_width=True)
+                       mime="text/html", width="stretch")
     if cp.exists():
         d2.download_button("CSV for ordering", cp.read_bytes(),
                            file_name=cp.name, mime="text/csv",
-                           use_container_width=True)
+                           width="stretch")
     d3.download_button("result.json",
                        json.dumps(out, indent=2, default=str).encode(),
                        file_name=f"{safe}.json", mime="application/json",
-                       use_container_width=True)
+                       width="stretch")
 
     for i, r in enumerate(out["results"], 1):
         s_set, ev = r["set"], r["evaluation"]
         with st.container(border=True):
+            is_deg = bool(r.get("degenerate"))
             st.markdown(
                 f"**Set {i}** \u00b7 score {r['score']} \u00b7 "
                 f"{s_set['pair']['amplicon_len']} bp amplicon"
-                + ("  \u2b50 best" if i == 1 else ""))
+                + (" \u00b7 **IUPAC degenerate** "
+                   f"({s_set['degenerate']['total_fold']}-fold primer mix)"
+                   if is_deg else " \u00b7 plain")
+                + ("  \u2b50 best" if i == 1 else "")
+                + (" \u2014 ranked first because it detects more targets "
+                   "than any plain set" if r.get("promoted") else ""))
 
             table = []
             for label, key in (("Forward", "forward"), ("Reverse", "reverse"),
@@ -358,11 +435,26 @@ if out:
                 o = s_set.get(key)
                 if not o:
                     continue
-                table.append({"Oligo": label,
-                              "Sequence (5'\u21923')": o["seq"],
-                              "Tm (\u00b0C)": o["tm"], "GC (%)": o["gc"],
-                              "Length (nt)": o["len"]})
-            st.dataframe(table, hide_index=True, use_container_width=True)
+                tm = (f"{o['tm_range'][0]}\u2013{o['tm_range'][1]}"
+                      if o.get("tm_range") else f"{o['tm']}")
+                row = {"Oligo": label,
+                       "Sequence (5'\u21923')": o["seq"],
+                       "Tm (\u00b0C)": tm, "GC (%)": o["gc"],
+                       "Length (nt)": o["len"]}
+                if is_deg:
+                    row["Fold"] = o.get("fold", 1)
+                table.append(row)
+            st.dataframe(table, hide_index=True, width="stretch")
+            if is_deg:
+                miss = []
+                for key in ("forward", "reverse", "probe"):
+                    o = s_set.get(key) or {}
+                    for u in o.get("unresolved", []):
+                        if u.get("why") != "insertion/deletion":
+                            miss.append(f"{key} position {u['pos'] + 1}: "
+                                        f"{u['why']}")
+                if miss:
+                    st.caption("Variants left uncovered: " + "; ".join(miss[:6]))
 
             st.markdown(figures.binding_map(s_set), unsafe_allow_html=True)
             st.markdown(figures.coverage_bar(ev), unsafe_allow_html=True)
@@ -380,7 +472,7 @@ if out:
                     "Binds well": f"{o['binds']}/{o['total']}",
                     "Median Tm drop (\u00b0C)": o["median_tm_drop"],
                 } for k, o in orep.items()], hide_index=True,
-                    use_container_width=True)
+                    width="stretch")
             if ev.get("amplified_without_probe"):
                 n_np = len(ev["amplified_without_probe"])
                 st.warning(f"{n_np} target(s) amplify but the probe would "
@@ -429,7 +521,7 @@ if out:
                   "Present in": f"{r['present_in']}/{r['of_targets']}",
                   "Mean identity (%)": r["mean_identity"],
                   "GC (%)": r["gc"]} for r in out["regions"]],
-                hide_index=True, use_container_width=True)
+                hide_index=True, width="stretch")
 
     with st.expander("Log"):
         st.code("\n".join(out["log"]))
@@ -455,6 +547,6 @@ with st.sidebar:
         stamp = f.parent.name
         when = f"{stamp[4:6]}/{stamp[6:8]} {stamp[9:11]}:{stamp[11:13]}"
         label = f"{when} · {d['organism']} · {d['mode']}"
-        if st.button(label, key=str(f), use_container_width=True):
+        if st.button(label, key=str(f), width="stretch"):
             st.session_state["last"] = d
             st.rerun()

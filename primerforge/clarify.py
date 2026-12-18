@@ -204,14 +204,26 @@ def questions_for(p, cache: Path, probe_data: bool = True) -> list:
 
     # ---- phage or virus without a host ------------------------------------
     if p.kind == "virus" and not p.host:
+        opts = []
+        if probe_data and p.target:
+            try:
+                from . import fetch
+                for h in fetch.virus_hosts(p.target):
+                    big = h.lower().startswith("homo sapiens")
+                    opts.append(Option(
+                        h, h, "genome too large to download; noted in the "
+                              "report instead" if big else
+                        "recorded host of this virus in NCBI"))
+            except Exception:                               # noqa: BLE001
+                pass
+        opts.append(Option("No host check", "", "related viruses only"))
         qs.append(Question(
             key="host",
             question="Which host should the assay avoid amplifying?",
             why="A phage assay that also amplifies its bacterial host is "
                 "useless, and the host genome is the one background that "
                 "matters most.",
-            options=[Option("No host check", "",
-                            "related viruses only")],
+            options=opts, default=opts[0].value,
             allow_other=True))
 
     return qs

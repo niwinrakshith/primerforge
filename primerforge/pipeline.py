@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import conserved, design, fetch, ispcr, targets
+from . import conserved, degenerate, design, fetch, ispcr, targets, universal
 from .rules import for_mode
 
 
@@ -36,6 +36,9 @@ class Request:
     max_assays: int = 4
     window: int = 400
     max_regions: int = 6
+    n_genomes: int = 50               # target genomes for organism/gene designs
+    gene_choice: str | None = None    # answer to "which gene did you mean?"
+    degenerate: str = "auto"          # never | auto | always
     workdir: Path = Path("runs")
     cache: Path = Path("cache/genomes")
 
@@ -45,19 +48,35 @@ AMR_HINT = ("bla", "mcr-", "van", "erm", "tet", "aac(", "aph(", "ant(",
             "sul", "dfr", "qnr", "oxa", "ndm", "kpc", "vim", "imp", "ctx-m")
 
 
+def looks_amr(text: str) -> bool:
+    import re as _re
+    t = text.lower()
+    for h in AMR_HINT:
+        # short hints must be a whole token: 'oxa' in 'oxa-48', not 'oxaloacetate'
+        if len(h) <= 4 and h[-1].isalpha():
+            if _re.search(rf"(?<![a-z]){_re.escape(h)}(?=[-\d ]|$)", t):
+                return True
+        elif h in t:
+            return True
+    return False
+
+
 def guess_kind(req: Request) -> str:
-    """Work out what sort of thing is being targeted, when not told."""
+    """Work out what sort of thing is being targeted, when not told.
+
+    Any organism with a gene goes down one path ('gene'), any organism
+    without one down another ('organism'). Resistance gene families and
+    pasted sequences keep their own paths because their background differs.
+    """
     if req.kind and req.kind != "auto":
+        if req.kind in ("species", "virus"):
+            return "gene" if req.gene else "organism"
         return req.kind
     if req.gene and fetch.parse_accession_or_sequence(req.gene):
         return "sequence"
-    probe = f"{req.target} {req.gene or ''}".lower()
-    if any(h in probe for h in AMR_HINT):
+    if looks_amr(f"{req.gene or req.target}"):
         return "amr"
-    if any(w in probe for w in ("phage", "virus", "viridae", "virales",
-                                "coronavirus", "influenza")):
-        return "virus"
-    return "species"
+    return "gene" if req.gene else "organism"
 
 
 def _design_masked(t: dict, rules, mode: str, max_sets: int, say=None):
@@ -75,7 +94,7 @@ def _design_masked(t: dict, rules, mode: str, max_sets: int, say=None):
                           variable_positions=var)
         if d["sets"]:
             note = (f"{len(var)} variable positions (conserved in <{int(thr * 100)}% "
-                    "of alleles) kept free of primers and probe")
+                    "of sequences) kept free of primers and probe")
             if say:
                 say("  " + note)
             return d, note
@@ -87,11 +106,119 @@ def _design_masked(t: dict, rules, mode: str, max_sets: int, say=None):
     return d, note
 
 
+def _want_degenerate(req, best_plain: float, t: dict) -> bool:
+    mode = (req.degenerate or "auto").lower()
+    if mode == "never":
+        return False
+    rows = (t.get("meta") or {}).get("rows") or []
+    if len(rows) < 2:
+        return False
+    if mode == "always":
+        return True
+    return best_plain < req.cover_target_pct
+
+
+def _degenerate_results(t, rules, req, tdb, ndb, n_inc, n_exc, units, unit,
+                        say, plain=()) -> list:
+    """Degenerate versions of the best-placed Primer3 sets, tested in silico.
+
+    Plain designs avoid variable positions; that is what fails when a gene
+    has no long conserved stretch. Here Primer3 is let onto variable
+    positions (masking relaxed step by step), every candidate gets IUPAC
+    bases where real variants sit, and the ones the alignment predicts to
+    cover most are run through the full in-silico PCR.
+    """
+    rows = t["meta"]["rows"]
+    cons = t["meta"].get("conservation") or []
+    pool, seen = [], set()
+    for r in plain:
+        pool.append(r["set"])
+    for thr in (0.80, 0.60, None):
+        var = [i for i, c in enumerate(cons) if thr is not None and c < thr]
+        d = design.design(t["seq"], rules, req.mode, max_sets=20,
+                          variable_positions=var or None)
+        pool.extend(d["sets"])
+    cands = []
+    for ps in pool:
+        key = (ps["forward"]["seq"], ps["reverse"]["seq"],
+               (ps.get("probe") or {}).get("seq"))
+        if key in seen:
+            continue
+        seen.add(key)
+        dset = degenerate.degenerate_set(ps, rows)
+        if dset is None:
+            continue
+        roles = {"forward": (dset["forward"], dset["forward"]["seq"]),
+                 "reverse": (dset["reverse"], dset["reverse"]["seq"])}
+        if dset.get("probe"):
+            roles["probe"] = (dset["probe"], dset["probe"]["seq"])
+        est = degenerate.predicted_coverage(roles, rows)
+        cands.append((est, -dset["degenerate"]["total_fold"], dset))
+    if not cands:
+        return []
+    cands.sort(key=lambda c: (c[0], c[1]), reverse=True)
+    say(f"  plain oligos miss strains; testing {min(4, len(cands))} "
+        f"degenerate (IUPAC) designs")
+    out = []
+    for est, _, dset in cands[:4]:
+        ev = ispcr.evaluate(dset, tdb, ndb, rules, n_targets=n_inc,
+                            n_nontargets=n_exc,
+                            expected_size=dset["pair"]["amplicon_len"],
+                            target_units=units)
+        ev["unit"] = unit
+        import math
+        fold_pen = math.log2(max(1, dset["degenerate"]["total_fold"]))
+        out.append({"set": dset, "evaluation": ev, "degenerate": True,
+                    "predicted_pct": round(100 * est, 1),
+                    "score": round(ispcr.score(ev, dset, rules) - fold_pen, 2),
+                    "template": t["desc"], "region": _slim(t.get("meta")) or None})
+    best = max(out, key=lambda r: r["evaluation"]["inclusivity_pct"])
+    say(f"  best degenerate design: {best['evaluation']['inclusivity_pct']}% "
+        f"({best['set']['degenerate']['total_fold']}-fold)")
+    return out
+
+
+def _promote_degenerate(results: list, req, say) -> list:
+    """Put the best degenerate design first when it clearly earns it.
+
+    The score ranks plain designs slightly ahead at equal coverage, which is
+    right. But "when needed" means: if plain primers miss strains and the
+    degenerate set detects clearly more (2+ percentage points, or reaches
+    the coverage target that plain could not), it leads. The plain set stays
+    listed beside it.
+    """
+    if (req.degenerate or "auto").lower() == "never":
+        return results
+    plain = [r for r in results if not r.get("degenerate")]
+    deg = [r for r in results if r.get("degenerate")]
+    if not plain or not deg:
+        return results
+    pct = lambda r: r["evaluation"]["inclusivity_pct"]          # noqa: E731
+    bp = max(plain, key=lambda r: (pct(r), r["score"]))
+    bd = max(deg, key=lambda r: (pct(r), r["score"]))
+    gain = pct(bd) - pct(bp)
+    reaches = pct(bd) >= req.cover_target_pct > pct(bp)
+    excl_ok = bd["evaluation"]["exclusivity_ok"] or not bp["evaluation"]["exclusivity_ok"]
+    if (gain >= 2.0 or reaches) and excl_ok and pct(results[0]) < pct(bd):
+        say(f"  degenerate set ranked first: {pct(bd)}% vs {pct(bp)}% plain")
+        bd["promoted"] = True
+        return [bd] + [r for r in results if r is not bd]
+    return results
+
+
 def _allele_names(tgt) -> set:
-    src = tgt.include.get("alleles")
-    if src is None:
-        return set()
-    return {l[1:].split()[0] for l in open(src) if l.startswith(">")}
+    """Unit names of a per-record target (alleles, virus genomes)."""
+    out = set()
+    for src in tgt.include.values():
+        out |= {l[1:].split()[0] for l in open(src) if l.startswith(">")}
+    return out
+
+
+def _slim(meta):
+    """Template metadata without the per-copy rows (large, design-only)."""
+    if not meta:
+        return meta
+    return {k: v for k, v in meta.items() if k not in ("rows",)}
 
 
 def run(req: Request, progress=None) -> dict:
@@ -129,6 +256,36 @@ def run(req: Request, progress=None) -> dict:
                                   n_host_genomes=req.n_nontarget_genomes,
                                   progress=say)
 
+    elif kind == "gene":
+        try:
+            tgt = universal.resolve_gene(
+                req.target, req.gene, run_dir, cache,
+                n_targets=req.n_genomes,
+                n_relatives=req.n_nontarget_species,
+                n_relative_genomes=req.n_nontarget_genomes,
+                host=req.host, extra_exclude=req.extra_nontargets,
+                choice=req.gene_choice, progress=say)
+        except universal.GeneChoice as gc:
+            return {"ok": False, "needs_choice": True, "reason": gc.reason,
+                    "organism": gc.organism, "query": gc.query,
+                    "candidates": [{"key": c["key"], "name": c["name"],
+                                    "product": c["product"], "copies": c["copies"],
+                                    "length": c["length"], "score": c["score"]}
+                                   for c in gc.candidates],
+                    "log": log, "run_dir": str(run_dir)}
+
+    elif kind == "organism":
+        tgt = universal.resolve_organism(
+            req.target, run_dir, cache, n_targets=min(req.n_genomes, 30),
+            n_relatives=req.n_nontarget_species,
+            n_relative_genomes=req.n_nontarget_genomes,
+            host=req.host, extra_exclude=req.extra_nontargets, rules=rules,
+            window=req.window, max_regions=req.max_regions, progress=say)
+        regions = tgt.regions
+        region_note = (f"{len(regions)} candidate regions found; designing on "
+                       f"the best {len(tgt.templates)}")
+        say(region_note)
+
     elif kind == "virus":
         tgt = targets.resolve_virus(req.target, cache,
                                     n_targets=req.n_target_genomes,
@@ -155,7 +312,7 @@ def run(req: Request, progress=None) -> dict:
         tgt.exclude.update(bt.exclude)
 
     # ---- BLAST databases ---------------------------------------------------
-    per_record = kind in ("amr", "sequence")
+    per_record = kind in ("amr", "sequence") or getattr(tgt, "per_record", False)
     dbdir = run_dir / "blastdb"
     tdb, n_inc = ispcr.build_db(tgt.include, dbdir, "targets",
                                 per_record=per_record)
@@ -225,8 +382,10 @@ def run(req: Request, progress=None) -> dict:
         f"{n_exc} {tgt.exclude_unit}")
     results, adjustments, gc_seen, explains = [], [], [], []
     mask_notes: list = []
-    units = sorted(_allele_names(tgt)) if per_record else None
+    units = (sorted(_allele_names(tgt)) if per_record
+             else sorted(tgt.include) if kind in ("gene", "organism") else None)
     for t in templates:
+        t_results = []
         d, note = _design_masked(t, rules, req.mode, req.max_sets, say)
         if note and note not in mask_notes:
             mask_notes.append(note)
@@ -243,13 +402,28 @@ def run(req: Request, progress=None) -> dict:
                                 expected_size=pset["pair"]["amplicon_len"],
                                 target_units=units)
             ev["unit"] = tgt.include_unit
-            results.append({
+            t_results.append({
                 "set": pset, "evaluation": ev,
                 "score": ispcr.score(ev, pset, rules),
                 "template": t["desc"],
-                "region": t.get("meta") or None,
+                "region": _slim(t.get("meta")) or None,
             })
+        results.extend(t_results)
+        # ---- IUPAC: only when plain oligos miss strains (or always, if set)
+        best_plain = max((r["evaluation"]["inclusivity_pct"] for r in t_results),
+                         default=0.0)
+        # a family split into groups (CTX-M) gets group-specific assays from
+        # the group plan; a broad degenerate family-wide primer would overlap
+        # those assays and cost a tube in a panel, so it is not tried there
+        grouped = (kind == "amr" and req.cover_family
+                   and len(getattr(tgt, "groups", []) or []) > 1)
+        if not grouped and _want_degenerate(req, best_plain, t):
+            deg = _degenerate_results(t, rules, req, tdb, ndb, n_inc, n_exc,
+                                      units, tgt.include_unit, say,
+                                      plain=t_results)
+            results.extend(deg)
     results.sort(key=lambda r: -r["score"])
+    results = _promote_degenerate(results, req, say)
 
     # ---- covering search --------------------------------------------------
     # A diverse family (CTX-M spans several groups) cannot always be caught by
@@ -263,6 +437,32 @@ def run(req: Request, progress=None) -> dict:
         coverage_plan, group_plan = _group_plan(
             tgt, results, req, rules, run_dir, dbdir, tdb, ndb, n_exc,
             units, say)
+    # a grouped family that still ends up as ONE family-wide assay (VIM):
+    # that assay may use IUPAC bases like any single-gene design. Several
+    # group-specific assays (CTX-M) stay plain, so they do not overlap.
+    if (group_plan is not None and coverage_plan
+            and coverage_plan["n_assays"] == 1
+            and coverage_plan["pct"] < req.cover_target_pct
+            and _want_degenerate(req, coverage_plan["pct"], templates[0])):
+        deg = _degenerate_results(templates[0], rules, req, tdb, ndb, n_inc,
+                                  n_exc, units, tgt.include_unit, say,
+                                  plain=[r for r in results if not r.get("degenerate")])
+        if deg:
+            bd = max(deg, key=lambda r: (r["evaluation"]["inclusivity_pct"], r["score"]))
+            gain = bd["evaluation"]["inclusivity_pct"] - coverage_plan["pct"]
+            if (gain >= 2.0 or bd["evaluation"]["inclusivity_pct"] >= req.cover_target_pct) \
+                    and bd["evaluation"]["exclusivity_ok"]:
+                bd["promoted"] = True
+                say(f"  one family-wide assay: IUPAC version detects "
+                    f"{bd['evaluation']['inclusivity_pct']}% vs {coverage_plan['pct']}%")
+                results = [bd] + [r for r in results if r is not bd] + \
+                          [r for r in deg if r is not bd]
+                coverage_plan, group_plan = _group_plan(
+                    tgt, results, req, rules, run_dir, dbdir, tdb, ndb, n_exc,
+                    units, say)
+            else:
+                results.extend(deg)
+
     if (kind == "amr" and results and req.cover_family and group_plan is None
             and results[0]["evaluation"]["inclusivity_pct"] < req.cover_target_pct):
         plan = [{"assay": 1, "set": results[0],
@@ -336,7 +536,15 @@ def run(req: Request, progress=None) -> dict:
             say(f"{len(plan)} assays needed to reach {final_pct}% of "
                 f"{tgt.name}")
 
-    results = results[:max(req.max_sets, 5)]
+    kept = results[:max(req.max_sets, 5)]
+    # plain and degenerate are shown side by side: keep the best of each
+    for flag in (True, False):
+        if not any(bool(r.get("degenerate")) == flag for r in kept):
+            extra_r = next((r for r in results
+                            if bool(r.get("degenerate")) == flag), None)
+            if extra_r is not None:
+                kept.append(extra_r)
+    results = kept
 
     if not results:
         return {"ok": False, "reason": "no primer sets passed the rules",
@@ -344,13 +552,26 @@ def run(req: Request, progress=None) -> dict:
                 "organism": tgt.name}
 
     say(f"done in {time.time() - t0:.0f}s")
+    gene_meta = getattr(tgt, "meta", {}) or {}
+    same = gene_meta.get("same_group") or []
+    if same and results:
+        hit = {q["genome"].partition(":")[2].replace("_", " ") or q["genome"].replace("_", " ")
+               for q in results[0]["evaluation"]["nontarget_products"]}
+        if hit and all(any(sg in h or h in sg for sg in same) for h in hit):
+            tgt.notes.append(
+                "The best set also amplifies " + ", ".join(sorted(hit))
+                + ": these sit in the same species, complex or group as the "
+                "target. That is usually the marker's biology (it is shared "
+                "across the group), not a design fault; a different gene is "
+                "needed to tell them apart.")
     out = {
         "ok": True,
         "request": {k: (str(v) if isinstance(v, Path) else v)
                     for k, v in req.__dict__.items()},
         "kind": kind,
         "organism": tgt.name,
-        "taxid": (extra.get("tax") or {}).get("tax_id"),
+        "taxid": (extra.get("tax") or {}).get("tax_id") or gene_meta.get("taxid"),
+        "gene_info": gene_meta,
         "template": templates[0]["desc"],
         "templates": [t["desc"] for t in templates],
         "regions": regions,
@@ -408,7 +629,8 @@ def run_panel(targets_spec: list, base: Request, progress=None) -> dict:
                          "gene": spec.get("gene"),
                          "kind": spec.get("kind", base.kind),
                          "amr_groups": spec.get("amr_groups",
-                                                base.amr_groups)})
+                                                base.amr_groups),
+                         "gene_choice": spec.get("gene_choice")})
         try:
             out = run(req, progress=say)
         except Exception as e:                              # noqa: BLE001

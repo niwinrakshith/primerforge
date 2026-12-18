@@ -1,7 +1,9 @@
 # PrimerForge
 
-Primer and probe design for any organism, with in-silico PCR against close
-relatives. Internal lab tool.
+Primer and probe design for any organism and any gene, with in-silico PCR
+against many strains of the target and its closest relatives. Internal lab
+tool. Bacteria, fungi, parasites, viruses, phages and resistance genes all go
+through the same pipeline.
 
 Two modes:
 
@@ -30,10 +32,13 @@ streamlit run app.py
 
 Then type what you want, for example:
 
-- `qPCR with probe for Campylobacter jejuni, hipO gene`
-- `conventional PCR for Klebsiella pneumoniae, rcsA gene`
-- `qPCR assay specific to Listeria monocytogenes, exclude Listeria innocua`
-- `qPCR for Campylobacter jejuni` — no gene, so a specific region is found for you
+- `qPCR for Helicobacter pylori glmM gene`
+- `conventional PCR for the urease gene of H. pylori` — a description; it asks which urease gene
+- `qPCR for SARS-CoV-2 N gene`
+- `primers for T4 phage major capsid protein`
+- `Plasmodium falciparum 18S rRNA qpcr`
+- `qPCR for Candida auris` — no gene, so a specific region is found for you
+- `qpcr primers for Enterobacteriaceae panel - blandm, blakpc, oxa-48like, ctx-m`
 
 It shows how it read your request before running, and every setting stays
 editable under **Settings**. There is no API key and no model call: the prompt
@@ -43,17 +48,20 @@ offline.
 **Command line**
 
 ```bash
-python run.py --target "Campylobacter jejuni" --gene hipO --mode qpcr
-python run.py --target "Klebsiella pneumoniae" --gene rcsA --mode conventional
+python run.py --target "Helicobacter pylori" --gene glmM
+python run.py --target "H. pylori" --gene urease --gene-choice ureB
+python run.py --target SARS-CoV-2 --gene N
 python run.py --target 573 --sequence my_target.fasta --mode qpcr
-python run.py --target "Listeria monocytogenes" --mode qpcr   # no gene
+python run.py --target "Candida auris"                      # no gene
 ```
 
 | Flag | Default | What it does |
 |---|---|---|
 | `--gene` | — | gene name, locus tag, or product text. Omit to search for a region |
 | `--sequence` | — | FASTA file or raw sequence to target |
-| `--targets N` | 5 | target genomes for the inclusivity check |
+| `--targets N` | 50 | target genomes, picked to be diverse (capped by size for big genomes) |
+| `--degenerate` | `auto` | IUPAC bases: `auto` (only when plain primers miss strains), `never`, `always` |
+| `--gene-choice` | — | which gene, when `--gene` matches several |
 | `--relatives N` | 6 | close relative species used as non-targets |
 | `--also-exclude ...` | — | extra non-target organisms by name or taxid |
 | `--sets N` | 5 | candidate sets to design |
@@ -66,20 +74,68 @@ figures, a CSV you can paste into an oligo order, and the full
 
 ## What it does
 
-1. Resolves the organism through NCBI Taxonomy and downloads target genomes.
-2. Picks non-targets by walking to the parent taxon and taking sibling species,
-   ranked by how well sequenced they are. `Candidatus`, `unclassified` and
-   `environmental samples` are excluded.
-3. Gets the template, one of three ways:
-   - **a gene you name** — pulled from the annotation; if the first assembly
-     does not annotate it, the others are tried and a failure lists near matches
-   - **a sequence you paste**
-   - **nothing** — then it finds a region for you (below)
-4. Designs primers and probe with Primer3.
-5. Runs in-silico PCR by BLAST against both genome sets, pairing binding sites
-   by orientation and distance. A site only counts if the primer's 3' end
-   matches exactly.
-6. Ranks by inclusivity, exclusivity and thermodynamics.
+One pipeline for every request:
+
+```
+prompt -> questions -> genomes -> gene copies -> alignment -> conservation mask
+       -> Primer3 -> (IUPAC if needed) -> in-silico PCR -> rank -> report
+```
+
+1. **Organism.** Any name NCBI Taxonomy knows, including shorthand:
+   `H. pylori`, `T4 phage`, `SARS-CoV-2` are resolved through NCBI's own name
+   suggestions.
+2. **Genomes, chosen to be diverse.** Up to 50, spread across countries,
+   years and studies (for viruses also lineages), so 50 genomes are not one
+   outbreak 50 times. Complete genomes first; drafts only if too few exist.
+   Large genomes get fewer (a download budget of ~600 Mb). Viruses with
+   millions of records (SARS-CoV-2) use recent releases plus the reference.
+3. **The gene.** By name (`glmM`), description (`urease subunit beta`,
+   `major capsid protein`), older names (`ureC` = glmM in H. pylori) or
+   interchangeable words (`capsid` = `head` in phage annotations). When
+   several genes match, it stops and asks which. If the RefSeq annotation
+   lacks the gene (common for eukaryote rRNA), the submitter's GenBank
+   annotation is tried.
+4. **Every copy, in every genome.** The gene from the annotated genome is
+   BLASTed against all target genomes, so unannotated copies are found and
+   multi-copy targets (IS6110: 1–27 per genome) are handled.
+5. **Alignment.** MAFFT aligns the distinct copies; each position gets the
+   share of copies that agree with the consensus.
+6. **Design.** Primer3, with positions that vary in >5% of copies masked so
+   no oligo sits on them (relaxed to 10%, then 20%, only if nothing fits).
+7. **IUPAC, only when needed** (below).
+8. **In-silico PCR** against every target genome and every non-target.
+9. **Non-targets.** The closest relatives: half the slots for the nearest
+   cousins (same species complex first), half for the best-sequenced species
+   of the genus; sister genera when the genus has too few (Salmonella ->
+   E. coli, Klebsiella, Citrobacter ...). Plus a host and anything you name.
+   Genomes over 200 Mb (human) cannot be downloaded; the report says so.
+
+## IUPAC degenerate primers
+
+Tried only when plain primers detect fewer than 95% of the targets (setting:
+when needed / never / always). Rules:
+
+- a degenerate base only where a variant is seen in **2 or more** sequences
+- **never in the last 5 nt** of a primer's 3' end
+- at most **3 positions and 8-fold** per primer; the probe at most **1**
+- every variant of a degenerate oligo is tested in the in-silico PCR
+
+A degenerate set is ranked first only when it detects clearly more (2+
+points, or reaches 95% where plain could not) without losing specificity.
+Plain and degenerate are always listed side by side. Families split into
+groups (CTX-M) keep plain group-specific assays, because a broad degenerate
+primer would overlap them and cost a tube in a panel.
+
+## In-silico PCR: how a site is judged
+
+- BLAST (`blastn-short`) finds every place each oligo could bind.
+- The full site is rebuilt from the genome, including bases BLAST left out of
+  its alignment, and the duplex Tm is computed with mismatches
+  (nearest-neighbour, at the PCR's salt and primer concentration).
+- A primer binds if its last 5 nt match exactly and its Tm drops no more than
+  5 °C. A probe binds if its Tm stays 3 °C above the primers'.
+- A target is **detected** only if both primers make the right-size product
+  and, for qPCR, the probe binds inside it.
 
 ## Finding a region with no gene named
 
@@ -120,6 +176,13 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
   MGB or LNA probe.
 - The automatic region search uses one anchor genome. A region absent from the
   anchor but present in other strains will not be found.
+- Genomes larger than 200 Mb (human, most plants and animals) are not
+  downloaded, so specificity against them is not checked in silico.
+- When NCBI holds few genomes of an organism, the coverage figure rests on
+  few strains; the report warns when fewer than 10 were available.
+- A marker shared across a species complex (IS6110 across the TB complex,
+  18S across the ape Plasmodium) will amplify those relatives. The report
+  says so; that is biology, not a design fault.
 
 ## Tests
 
@@ -137,7 +200,10 @@ regressions for every bug found during the build.
 app.py                     web app (streamlit run app.py)
 run.py                     command line
 primerforge/rules.py       every threshold, and the adaptive logic
-primerforge/fetch.py       NCBI taxonomy, genomes, gene extraction
+primerforge/fetch.py       NCBI taxonomy, diverse genome selection, downloads
+primerforge/universal.py   any organism + any gene, or no gene
+primerforge/genes.py       find a gene by name or description, collect copies, align
+primerforge/degenerate.py  IUPAC degenerate oligos
 primerforge/conserved.py   automatic region search
 primerforge/design.py      Primer3 wrapper, probe post-checks
 primerforge/ispcr.py       BLAST in-silico PCR, scoring

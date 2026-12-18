@@ -41,6 +41,9 @@ class Target:
     include_unit: str = "target genomes"
     exclude_unit: str = "non-target genomes"
     notes: list = field(default_factory=list)
+    per_record: bool = False        # each fasta record is its own unit
+    regions: list = field(default_factory=list)
+    meta: dict = field(default_factory=dict)
 
 
 # ==========================================================================
@@ -239,6 +242,14 @@ def _conservation(seqs: list) -> list:
     return out
 
 
+def _rows(seqs: list) -> list:
+    """Alleles of the consensus length, one row each, for degenerate design."""
+    from collections import Counter
+    lengths = Counter(len(s) for s in seqs)
+    modal = lengths.most_common(1)[0][0]
+    return [(s, 1) for s in seqs if len(s) == modal]
+
+
 def resolve_amr(gene: str, workdir: Path, cache: Path,
                 host_taxa: list | None = None,
                 n_host_genomes: int = 1,
@@ -294,7 +305,8 @@ def resolve_amr(gene: str, workdir: Path, cache: Path,
                  + (f" — {alleles[0]['desc']}" if alleles[0].get("desc") else "")),
         "seq": cons,
         "meta": {"family": key, "n_alleles": len(alleles),
-                 "conservation": _conservation(seqs)},
+                 "conservation": _conservation(seqs),
+                 "rows": _rows(seqs)},
     }]
     t.groups = allele_groups(key, alleles)
     t.notes.append(
@@ -521,6 +533,7 @@ def subset_target(base: Target, allele_names: set, workdir: Path,
                 f"{len(cons)} bp",
         "seq": cons,
         "meta": {"family": base.name, "n_alleles": len(keep), "subset": tag,
-                 "conservation": _conservation(list(keep.values()))},
+                 "conservation": _conservation(list(keep.values())),
+                 "rows": _rows(list(keep.values()))},
     }]
     return t

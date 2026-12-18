@@ -25,6 +25,31 @@ def _group_nontarget(products: list) -> list:
     return [(_pretty(k), len(v), sorted(set(v))) for k, v in sorted(by.items())]
 
 
+def _tm(o) -> str:
+    r = o.get("tm_range")
+    return f"{r[0]}-{r[1]}" if r else f"{o['tm']}"
+
+
+def _kind(r) -> str:
+    if r.get("degenerate"):
+        return f"IUPAC degenerate, {r['set']['degenerate']['total_fold']}-fold primer mix"
+    return "plain"
+
+
+def _summary(out) -> str | None:
+    plain = [r["evaluation"]["inclusivity_pct"] for r in out["results"]
+             if not r.get("degenerate")]
+    deg = [r["evaluation"]["inclusivity_pct"] for r in out["results"]
+           if r.get("degenerate")]
+    if not deg:
+        return None
+    return (f"Plain primers reach {max(plain) if plain else 0}% of "
+            f"{out.get('include_unit', 'targets')}; with IUPAC degenerate bases "
+            f"{max(deg)}%. A degenerate primer is ordered as a mixed-base oligo "
+            "(R = A/G, Y = C/T ...); each exact variant is a fraction of the "
+            "total, so use it only where the extra coverage matters.")
+
+
 def _oligo_rows(s):
     rows = [("Forward", s["forward"]), ("Reverse", s["reverse"])]
     if s.get("probe"):
@@ -50,14 +75,16 @@ def text_report(out: dict, top: int = 3) -> str:
       f"{out.get('exclude_unit', 'non-target genomes')}")
     for n in out.get("notes", []):
         A(f"Note     : {n}")
+    if _summary(out):
+        A(f"IUPAC    : {_summary(out)}")
     A("")
     for i, r in enumerate(out["results"][:top], 1):
         s, ev = r["set"], r["evaluation"]
         A(f"--- Set {i}   score {r['score']}  "
-          f"amplicon {s['pair']['amplicon_len']} bp ---")
+          f"amplicon {s['pair']['amplicon_len']} bp  ({_kind(r)}) ---")
         for label, o in _oligo_rows(s):
             A(f"  {label:<8} {o['seq']}")
-            A(f"  {'':<8} Tm {o['tm']} C   GC {o['gc']}%   {o['len']} nt")
+            A(f"  {'':<8} Tm {_tm(o)} C   GC {o['gc']}%   {o['len']} nt")
         A(f"  Inclusivity : {ev['inclusivity_n']}/{ev['inclusivity_total']} "
           f"{out.get('include_unit', 'target genomes')} "
           f"({ev['inclusivity_pct']}%)")
@@ -156,18 +183,20 @@ def html_report(out: dict, path: Path, top: int = 5) -> Path:
         A(f"<div class=adj>{e(n)}</div>")
     for adj in out["adjustments"]:
         A(f"<div class=adj>Rule adjusted: {e(adj)}</div>")
+    if _summary(out):
+        A(f"<div class=adj>{e(_summary(out))}</div>")
 
     for i, r in enumerate(out["results"][:top], 1):
         s, ev = r["set"], r["evaluation"]
         best = " best" if i == 1 else ""
         A(f"<div class='card{best}'>")
         A(f"<h2>Set {i} &middot; score {r['score']} &middot; "
-          f"{s['pair']['amplicon_len']} bp amplicon</h2>")
+          f"{s['pair']['amplicon_len']} bp amplicon &middot; {e(_kind(r))}</h2>")
         A("<table><tr><th>Oligo</th><th>Sequence (5'&rarr;3')</th>"
           "<th>Tm</th><th>GC</th><th>Length</th></tr>")
         for label, o in _oligo_rows(s):
             A(f"<tr><td>{label}</td><td class=seq>{e(o['seq'])}</td>"
-              f"<td>{o['tm']} &deg;C</td><td>{o['gc']}%</td>"
+              f"<td>{_tm(o)} &deg;C</td><td>{o['gc']}%</td>"
               f"<td>{o['len']} nt</td></tr>")
         A("</table>")
         A(f"<div class=fig>{figures.binding_map(s)}</div>")
@@ -236,13 +265,15 @@ def csv_report(out: dict, path: Path) -> Path:
             "organism": out["organism"],
             "template": r.get("template", out.get("template", "")),
             "amplicon_bp": s["pair"]["amplicon_len"],
+            "type": "degenerate" if r.get("degenerate") else "plain",
             "inclusivity": f'{ev["inclusivity_n"]}/{ev["inclusivity_total"]}',
             "exclusivity_clean": ev["exclusivity_ok"],
             "warnings": "; ".join(s.get("warnings", [])),
         }
         for role, o in _oligo_rows(s):
             rows.append({**base, "oligo": role, "sequence": o["seq"],
-                         "tm_C": o["tm"], "gc_pct": o["gc"], "length_nt": o["len"]})
+                         "tm_C": _tm(o), "gc_pct": o["gc"], "length_nt": o["len"],
+                         "fold": o.get("fold", 1)})
     if not rows:
         return path
     with open(path, "w", newline="") as fh:
