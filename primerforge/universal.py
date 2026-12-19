@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections import Counter
 from pathlib import Path
 
-from . import conserved, fetch, genes, ispcr
+from . import conserved, fetch, genes, ispcr, specific
 from .targets import Target
 
 VIRUS_ROOT = 10239
@@ -204,14 +204,37 @@ def _template_from_copies(copies: list, label: str, workdir: Path, say) -> dict:
     weights = {f"v{i}": n for i, (_, n) in enumerate(distinct)}
     aligned = genes.align(names, workdir / "align")
     pr = genes.profile(aligned, weights)
-    var = sum(1 for x in pr["conservation"] if x < 0.95)
+    cons_copy = pr["conservation"]
+    conservation = cons_copy
+    units_of = {}
+    for c in copies:
+        units_of.setdefault(c["seq"], set()).add(c["unit"])
+    n_units = len({c["unit"] for c in copies})
+    multi = len(copies) > n_units
+    if multi:
+        # a strain needs only ONE copy to amplify: a position counts as
+        # conserved in a genome if any of its copies has the consensus base
+        # (P. falciparum's A- and S-type 18S differ from each other, but
+        # every strain carries both)
+        seqs = [s for s, _ in distinct]
+        cons = pr["consensus"]
+        conservation = []
+        for i, b in enumerate(cons):
+            hit = set()
+            for k, (row, _) in enumerate(pr["rows"]):
+                if row[i] == b:
+                    hit |= units_of.get(seqs[k], set())
+            conservation.append(round(len(hit) / n_units, 4))
+    var = sum(1 for x in conservation if x < 0.95)
     say(f"  {len(copies)} copies, {len(cnt)} distinct versions; "
-        f"{var} of {len(pr['consensus'])} positions vary in >5% of copies")
+        f"{var} of {len(pr['consensus'])} positions vary in >5% of "
+        + ("genomes (counting any copy)" if multi else "copies"))
     return {
         "desc": (f"{label}: consensus of {len(copies)} copies "
                  f"({len(cnt)} distinct), {len(pr['consensus'])} bp"),
         "seq": pr["consensus"],
-        "meta": {"conservation": pr["conservation"], "rows": pr["rows"],
+        "meta": {"conservation": conservation, "conservation_copies": cons_copy,
+                 "rows": pr["rows"], "multi_copy": multi,
                  "n_copies": len(copies), "n_distinct": len(cnt),
                  "rare_dropped": dropped, "variable_positions": var},
     }
@@ -331,6 +354,21 @@ def resolve_gene(organism: str, gene_query: str, workdir: Path, cache: Path,
                        "figure rests on few strains.")
     _add_exclusions(t, tax, virus, cache, n_relatives, n_relative_genomes,
                     host, extra_exclude or [], say)
+    # the same gene in the relatives, aligned to the target, so primers can
+    # be aimed at the bases where they differ
+    if t.exclude:
+        try:
+            nt = specific.homolog_rows(tmpl["seq"], t.exclude,
+                                       workdir / "homologs", per_record=virus)
+        except Exception as e:                                # noqa: BLE001
+            nt = []
+            say(f"  ! could not compare with relatives' copies: {e}")
+        tmpl["meta"]["nt_rows"] = nt
+        if nt:
+            units_h = sorted({u for u, _ in nt})
+            say(f"  {chosen['key']} also occurs in {len(units_h)} non-target "
+                "genome(s); primers will be aimed at where they differ if needed")
+            t.meta["homolog_in"] = units_h
     t.meta.update({"taxid": tax["tax_id"], "virus": virus, "gene": chosen["key"],
                    "product": chosen["product"], "genomes_total": n_all,
                    "genomes_with": len(col["units_with"])})

@@ -7,6 +7,9 @@ Examples
   python run.py --target "H. pylori" --gene "urease subunit beta"
   python run.py --target SARS-CoV-2 --gene N
   python run.py --target "Candida auris"            (no gene: finds a region)
+  python run.py --plasmid construct.gb --job insert --feature GFP
+  python run.py --plasmid pET-28a.gb --job insert --insert-len 1200
+  python run.py --plasmid pET-28a.gb --job feature --feature KanR --mode qpcr
   python run.py --target 573 --sequence target.fasta --mode qpcr
 """
 from __future__ import annotations
@@ -24,7 +27,7 @@ def main(argv=None) -> int:
         prog="primerforge",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=__doc__)
-    ap.add_argument("--target", required=True,
+    ap.add_argument("--target", default="",
                     help="organism name or NCBI taxid")
     g = ap.add_mutually_exclusive_group(required=False)
     g.add_argument("--gene", help="gene name or locus tag")
@@ -42,6 +45,14 @@ def main(argv=None) -> int:
                          "miss strains (auto), never, or always try")
     ap.add_argument("--gene-choice",
                     help="when --gene matches several genes, which one")
+    ap.add_argument("--plasmid", type=Path,
+                    help="plasmid file (GenBank or FASTA)")
+    ap.add_argument("--job", default="auto",
+                    choices=["auto", "insert", "detect", "feature"],
+                    help="plasmid job: insert check, detect plasmid, or a feature")
+    ap.add_argument("--feature", help="plasmid feature label (insert, KanR ...)")
+    ap.add_argument("--insert-len", type=int,
+                    help="empty vector: expected insert size in bp")
     ap.add_argument("--relatives", type=int, default=6,
                     help="number of close relative species as non-targets")
     ap.add_argument("--also-exclude", nargs="*", default=[],
@@ -69,6 +80,15 @@ def main(argv=None) -> int:
                   window=a.window, max_regions=a.regions,
                   extra_nontargets=list(a.also_exclude),
                   max_sets=a.sets, cache=Path(a.cache))
+    if a.plasmid:
+        req.plasmid_text = a.plasmid.read_text()
+        req.plasmid_job = a.job
+        req.plasmid_feature = a.feature
+        req.insert_len = a.insert_len
+        req.target = req.target or a.plasmid.stem
+    elif not a.target:
+        print("Error: --target (or --plasmid) is required", file=sys.stderr)
+        return 2
     try:
         out = run(req)
     except Exception as e:                                # noqa: BLE001
@@ -80,6 +100,25 @@ def main(argv=None) -> int:
         for c in out.get("candidates", []):
             print(f"  {c['key']!r:32} {c['product']}  ({c['length']} bp)")
         return 3
+    if out.get("kind") == "plasmid":
+        from primerforge.report import plasmid_csv, plasmid_html
+        if not out.get("ok"):
+            print(f"\n{out.get('reason')}")
+            if out.get("feature_names"):
+                print("Features: " + ", ".join(out["feature_names"]))
+            return 1
+        outdir = Path(a.out)
+        outdir.mkdir(parents=True, exist_ok=True)
+        import re as _re
+        safe = _re.sub(r"[^A-Za-z0-9._-]+", "_", out["organism"]).strip("_") or "plasmid"
+        rpt = plasmid_html(out, outdir / f"{safe}_{out['job']}.html")
+        csvp = plasmid_csv(out, outdir / f"{safe}_{out['job']}.csv")
+        for title, job, r in __import__("primerforge.report", fromlist=["x"])._plasmid_sets(out):
+            s_ = r["set"]
+            print(f"{job:12} {s_['forward']['seq']}  {s_['reverse']['seq']}  "
+                  f"{(s_.get('bands') or {}).get('with_insert') or s_['pair']['amplicon_len']}")
+        print(f"\nHTML report: {rpt}\nCSV (for ordering): {csvp}")
+        return 0
     print()
     print(text_report(out))
     outdir = Path(a.out)

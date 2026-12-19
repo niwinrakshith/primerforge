@@ -124,6 +124,14 @@ def _description(text: str, organism: str | None) -> str | None:
     return best
 
 
+PLASMID_WORDS = re.compile(
+    r"\b(plasmid|vector|colony\s*pcr|insert)\b|\b(p(?:ET|UC|GEX|cDNA|BAD|ACYC|"
+    r"BR322|MAL|GEM|Bluescript|LKO|X330|CDH|LVX|ENTR|DONR|DEST|JET)[\w().+-]*)", re.I)
+INSERT_LEN = re.compile(r"(\d+(?:\.\d+)?)\s*(kb|bp)\s*(?:long\s*)?insert|"
+                        r"insert\s*(?:of|is|size|length)?\s*(?:~|about)?\s*"
+                        r"(\d+(?:\.\d+)?)\s*(kb|bp)", re.I)
+
+
 @dataclass
 class Parsed:
     target: str | None = None
@@ -139,9 +147,22 @@ class Parsed:
     extra_nontargets: list = field(default_factory=list)
     sequence: str | None = None
     uncertain: list = field(default_factory=list)
+    plasmid_job: str | None = None
+    insert_len: int | None = None
 
     def summary(self) -> str:
         bits = []
+        if self.kind == "plasmid":
+            job = {"insert": "check an insert (colony PCR)",
+                   "detect": "detect the plasmid"}.get(self.plasmid_job or "",
+                                                       "plasmid primers")
+            bits.append(f"plasmid **{self.target}**")
+            bits.append(f"**{job}**")
+            if self.insert_len:
+                bits.append(f"insert **{self.insert_len} bp**")
+            bits.append("**qPCR with probe**" if self.mode == "qpcr"
+                        else "**conventional PCR**")
+            return "; ".join(bits)
         if self.kind == "amr":
             bits.append("**resistance gene** target")
         elif self.target:
@@ -383,6 +404,30 @@ def parse(text: str) -> Parsed:
             if name not in p.extra_nontargets:
                 p.extra_nontargets.append(name)
 
+    # ---- plasmids: the sequence comes from a file; read the job here
+    pm = PLASMID_WORDS.search(t)
+    if pm and not p.panels and p.kind != "amr":
+        p.kind = "plasmid"
+        named = PLASMID_WORDS.search(t)
+        vec = next((m.group(2) for m in PLASMID_WORDS.finditer(t) if m.group(2)), None)
+        p.target = vec or "plasmid"
+        low = t.lower()
+        if re.search(r"insert|colony|verify|confirm|screen|orientation", low):
+            p.plasmid_job = "insert"
+        elif re.search(r"\bdetect|presence|quantif|copy number", low):
+            p.plasmid_job = "detect"
+        m2 = INSERT_LEN.search(t)
+        if m2:
+            num = float(m2.group(1) or m2.group(3))
+            unit = (m2.group(2) or m2.group(4)).lower()
+            p.insert_len = int(num * 1000) if unit == "kb" else int(num)
+        # a gene named for a plasmid is a feature of it, not an organism gene
+        p.uncertain = [u for u in p.uncertain if "organism" not in u.lower()]
+        if p.gene and p.gene.lower() in ("insert", "plasmid", "vector"):
+            p.gene, p.genes = None, []
+        if p.plasmid_job == "insert" and any("assay type not stated" in u for u in p.uncertain):
+            p.mode = "conventional"
+            p.uncertain = [u for u in p.uncertain if "assay type" not in u]
     return p
 
 
@@ -405,5 +450,11 @@ def to_request(p: Parsed, **overrides):
         kw["n_genomes"] = max(3, min(50, p.n_target_genomes))
     if p.n_nontarget_species is not None:
         kw["n_nontarget_species"] = p.n_nontarget_species
+    if p.kind == "plasmid":
+        kw["plasmid_job"] = p.plasmid_job or "auto"
+        kw["insert_len"] = p.insert_len
+        kw["plasmid_feature"] = p.gene
+        if any("assay type not stated" in u for u in p.uncertain) and p.plasmid_job == "insert":
+            kw["mode"] = "conventional"      # colony PCR is read on a gel
     kw.update({k: v for k, v in overrides.items() if v is not None})
     return Request(**kw)

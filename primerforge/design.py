@@ -81,6 +81,16 @@ def _probe_checks(probe: str, probe_tm: float, p_tm_max: float, r: Rules) -> lis
 MAX_REGIONS = 200        # Primer3's own limit on excluded intervals
 
 
+def tandem_repeat(seq: str) -> str | None:
+    """A di- or trinucleotide repeated 4+ times (CATCATCATCAT), or None.
+    Such primers can anneal shifted by one repeat unit."""
+    import re as _re
+    m = _re.search(r"([ACGT]{2,3})\1{3,}", seq.upper())
+    if m and len(set(m.group(1))) > 1:
+        return f"({m.group(1)})x{len(m.group(0)) // len(m.group(1))}"
+    return None
+
+
 def _runs(positions: list, merge_gap: int = 0) -> list:
     """[3,4,5,9] -> [[3,3],[9,1]]: Primer3's start,length form.
 
@@ -100,7 +110,8 @@ def _runs(positions: list, merge_gap: int = 0) -> list:
 
 def design(template: str, rules: Rules, mode: str,
            max_sets: int = 10, target_region: tuple | None = None,
-           variable_positions: list | None = None) -> dict:
+           variable_positions: list | None = None,
+           extra_seq_args: dict | None = None) -> dict:
     """Design primer (and probe) sets on one template.
 
     Returns {'sets': [...], 'explain': {...}}. Sets failing a post-check carry
@@ -132,7 +143,14 @@ def design(template: str, rules: Rules, mode: str,
             seq_args["SEQUENCE_EXCLUDED_REGION"] = runs
             seq_args["SEQUENCE_INTERNAL_EXCLUDED_REGION"] = runs
 
-    res = primer3.bindings.design_primers(seq_args, _global_args(rules, mode))
+    if extra_seq_args:
+        # e.g. SEQUENCE_PRIMER_PAIR_OK_REGION_LIST: where each primer may sit
+        seq_args.update(extra_seq_args)
+    gargs = _global_args(rules, mode)
+    if max_sets * 2 > gargs.get("PRIMER_NUM_RETURN", 0):
+        # callers that rank many candidates themselves ask for more
+        gargs["PRIMER_NUM_RETURN"] = max_sets * 2
+    res = primer3.bindings.design_primers(seq_args, gargs)
 
     n = int(res.get("PRIMER_PAIR_NUM_RETURNED", 0))
     sets, dropped = [], []
@@ -196,6 +214,13 @@ def design(template: str, rules: Rules, mode: str,
             if any("C-rich" in w for w in fails):
                 from .fetch import revcomp
                 item["probe"]["alt_strand_seq"] = revcomp(p_seq)
+        for role in ("forward", "reverse", "probe"):
+            o = item.get(role)
+            if o:
+                rep = tandem_repeat(o["seq"])
+                if rep:
+                    item["warnings"].append(
+                        f"{role} contains a repeat ({rep}): can bind out of register")
         sets.append(item)
         if len(sets) >= max_sets:
             break

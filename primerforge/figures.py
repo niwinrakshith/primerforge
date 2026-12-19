@@ -155,3 +155,52 @@ def coverage_bar(ev: dict, width: int = 560) -> str:
                  f'(of {ev["nontarget_total"]} background sequences)</text>')
     p.append("</svg>")
     return "".join(p)
+
+
+def gel_lanes(lanes: list, width: int = 560) -> str:
+    """Simulated gel with named lanes, each holding 0+ band sizes.
+
+    For plasmid checks: the same primers on the construct, the empty vector
+    and a reversed insert, side by side. An empty lane means no band.
+    """
+    ladder = [100, 200, 300, 500, 700, 1000, 1500, 3000]
+    sizes = [s for _, ss in lanes for s in ss]
+    lo = min(sizes + ladder)
+    hi = max(sizes + ladder)
+    top, bot, pad = 52, 300, 56
+    lane_w = 74
+
+    def y(size: int) -> float:
+        t = (math.log10(size) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
+        return bot - t * (bot - top)
+
+    n = len(lanes) + 1
+    w = max(width, pad * 2 + lane_w * n)
+    p = [f'<svg viewBox="0 0 {w} {bot + 40}" width="100%" role="img" '
+         f'aria-label="simulated gel" style="font:12px ui-sans-serif,system-ui;max-width:440px">']
+    p.append(f'<rect x="{pad - 18}" y="{top - 34}" width="{lane_w * n + 24}" '
+             f'height="{bot - top + 60}" rx="6" fill="var(--box,#f5f5f5)"/>')
+    lx = pad
+    p.append(f'<text x="{lx + lane_w / 2 - 5}" y="{top - 16}" fill="{MUTED}" '
+             f'text-anchor="middle">ladder</text>')
+    for b in ladder:
+        yy = y(b)
+        p.append(f'<rect x="{lx}" y="{yy:.1f}" width="{lane_w - 14}" '
+                 f'height="3" rx="1.5" fill="{MUTED}" opacity="0.55"/>')
+        p.append(f'<text x="{lx - 6}" y="{yy + 4:.1f}" fill="{MUTED}" '
+                 f'text-anchor="end">{b}</text>')
+    for i, (label, ss) in enumerate(lanes, start=1):
+        x0 = pad + lane_w * i
+        p.append(f'<text x="{x0 + lane_w / 2 - 7}" y="{top - 16}" fill="{MUTED}" '
+                 f'text-anchor="middle">{_e(label)}</text>')
+        if not ss:
+            p.append(f'<text x="{x0 + lane_w / 2 - 7}" y="{(top + bot) / 2:.0f}" '
+                     f'fill="{MUTED}" text-anchor="middle">no band</text>')
+        for size in ss:
+            yy = y(size)
+            p.append(f'<rect x="{x0}" y="{yy - 2:.1f}" width="{lane_w - 14}" '
+                     f'height="6" rx="3" fill="{F_COLOR}"/>')
+            p.append(f'<text x="{x0 + lane_w / 2 - 7}" y="{yy - 8:.1f}" '
+                     f'fill="{INK}" text-anchor="middle">{size}</text>')
+    p.append("</svg>")
+    return "".join(p)

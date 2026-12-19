@@ -39,6 +39,8 @@ Then type what you want, for example:
 - `Plasmodium falciparum 18S rRNA qpcr`
 - `qPCR for Candida auris` — no gene, so a specific region is found for you
 - `qpcr primers for Enterobacteriaceae panel - blandm, blakpc, oxa-48like, ctx-m`
+- `colony PCR to check my insert in pET-28a` — then upload the plasmid file
+- `qPCR for KanR in my plasmid`
 
 It shows how it read your request before running, and every setting stays
 editable under **Settings**. There is no API key and no model call: the prompt
@@ -110,6 +112,45 @@ prompt -> questions -> genomes -> gene copies -> alignment -> conservation mask
    E. coli, Klebsiella, Citrobacter ...). Plus a host and anything you name.
    Genomes over 200 Mb (human) cannot be downloaded; the report says so.
 
+## Specific to the target, not just conserved in it
+
+Conserved stretches of a gene are often conserved in its relatives too (18S
+across all *Plasmodium*). So when the best set amplifies a relative:
+
+1. the same gene is found in every relative's genome and aligned to the target
+2. hundreds of Primer3 candidates are drawn
+3. each is scored by how many relatives it can tell apart: a difference in a
+   primer's last 5 nt, 4+ differences in a primer, or 3+ in the probe
+4. the best go through the full in-silico PCR, and a set that keeps the
+   relatives out while detecting nearly as many targets is ranked first
+
+For multi-copy genes (18S, 16S, IS6110), a position counts as conserved if
+every strain has **at least one** copy carrying it, because one copy is
+enough to amplify. *P. falciparum* carries two 18S types that differ from
+each other; counted per copy, its species-specific positions looked variable
+and were masked away.
+
+## Plasmids
+
+Upload or paste the plasmid (GenBank keeps feature names; FASTA works too;
+from SnapGene or Benchling use *Export → GenBank*). Accession lookup is not
+possible from this environment. Circular sequences are handled: each design
+is made on a copy rotated to put the region of interest in the middle.
+
+- **Check an insert (colony PCR).** Flanking primers on the vector, with the
+  band size on the construct and on the empty vector, both measured in
+  silico. If the insert's sequence is in the file, a vector + insert pair
+  that gives a band only with the insert in the right orientation. Standard
+  primers already on the vector (M13, T7, SP6, BGH, CMV, pGEX, pBAD) are
+  listed with their band sizes.
+- **Detect the plasmid.** Primers specific to the plasmid, checked against
+  the host genome (E. coli by default). Sets on backbone shared by most lab
+  plasmids (ori, resistance marker, lac) are flagged and ranked lower.
+- **Amplify a feature** named in the file (KanR, lacI, GFP ...).
+
+Resistance markers are recognised by sequence (NCBI AMR catalogue), so an
+unlabelled FASTA still shows "blaTEM", "aph(3')-Ia" and so on.
+
 ## IUPAC degenerate primers
 
 Tried only when plain primers detect fewer than 95% of the targets (setting:
@@ -180,11 +221,8 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
   downloaded, so specificity against them is not checked in silico.
 - When NCBI holds few genomes of an organism, the coverage figure rests on
   few strains; the report warns when fewer than 10 were available.
-- Primers go to the most conserved positions of the target and are then
-  checked against relatives. They are not yet steered toward positions where
-  relatives differ, so for a gene conserved across a whole genus (18S in
-  *Plasmodium*) every candidate can cross-react. The report shows it; a
-  species-specific region needs a variable gene or a pasted region.
+- Specificity aiming needs the relatives' genomes to contain the gene. If a
+  relative is absent from NCBI, it is not checked.
 - A marker shared across a species complex (IS6110 across the TB complex,
   18S across the ape Plasmodium) will amplify those relatives. The report
   says so; that is biology, not a design fault.
@@ -209,6 +247,8 @@ primerforge/fetch.py       NCBI taxonomy, diverse genome selection, downloads
 primerforge/universal.py   any organism + any gene, or no gene
 primerforge/genes.py       find a gene by name or description, collect copies, align
 primerforge/degenerate.py  IUPAC degenerate oligos
+primerforge/specific.py    aim primers at where relatives differ
+primerforge/plasmid.py     plasmid files, circular coordinates, insert checks
 primerforge/conserved.py   automatic region search
 primerforge/design.py      Primer3 wrapper, probe post-checks
 primerforge/ispcr.py       BLAST in-silico PCR, scoring
@@ -243,6 +283,16 @@ reports/                   HTML and CSV output
 | *P. falciparum* 18S rRNA, qPCR | 25 (drafts included) | 25/25, but **also amplifies P. vivax, P. ovale** — see limits | — |
 | *Candida auris*, no gene | 30 (20 countries) | 30/30, clean vs 6 *Candidozyma* relatives | — |
 | CRO panels (regression) | catalogue alleles | unchanged; VIM now 93/97 with IUPAC (was 91/97) | — |
+
+### Day 4
+
+| Target | App's best set | Published assay, same genomes |
+|---|---|---|
+| *P. falciparum* 18S, species-specific | **24/25, no product in P. vivax, P. ovale, P. yoelii or the ape parasites** (Day 3: amplified all of them) | Snounou rFAL1/rFAL2: 24/25, none |
+| *L. monocytogenes* `hly` (homologs in relatives) | 50/50, no relatives | Rodríguez-Lázaro 2004: 50/50 |
+| pET-28a + GFP insert | flanking 989 / 263 bp; orientation pair: band only with the insert the right way round | T7 promoter + terminator: 983 / 257 bp |
+| pET-28a, KanR qPCR | inside KanR, no E. coli product | — |
+| pUC19 (unlabelled NCBI record) | blaTEM and M13 sites recognised; M13 pair 103 bp empty | — |
 
 The 16S case is the control. If a 16S assay came back "clean", the specificity
 check would be broken.

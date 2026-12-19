@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import traceback
 from pathlib import Path
@@ -160,14 +161,66 @@ with st.expander("Settings"):
                               "never in the last 5 nt of a primer's 3' end, "
                               "at most 3 per primer (8-fold) and 1 in the probe.")
 
-seq_text = st.text_area(
-    "Or paste a target sequence (FASTA or raw) — overrides the gene",
-    value=p.sequence or "", height=80)
+plasmid_text, pjob, pfeat, ins_len = None, "auto", None, None
+if p.kind == "plasmid":
+    st.markdown("**Your plasmid**: GenBank (.gb) keeps the feature names; "
+                "FASTA works too. From SnapGene or Benchling: *Export \u2192 GenBank*.")
+    up = st.file_uploader("Upload plasmid file",
+                          type=["gb", "gbk", "genbank", "ape", "fa", "fasta",
+                                "fna", "txt", "seq"])
+    pasted = st.text_area("\u2026or paste it here", height=100, key="plasmid_paste")
+    if up is not None:
+        plasmid_text = up.getvalue().decode("utf-8", "replace")
+    elif pasted.strip():
+        plasmid_text = pasted
+    feats = []
+    if plasmid_text:
+        try:
+            from primerforge import plasmid as _pm
+            _pp = _pm.read_plasmid(plasmid_text)
+            feats = sorted({f["label"] for f in _pp["features"]})
+            st.caption(f"{_pp['name']} \u00b7 {len(_pp['seq'])} bp \u00b7 "
+                       f"{'circular' if _pp['circular'] else 'linear'} \u00b7 "
+                       f"{len(feats)} labelled features")
+        except ValueError as e:
+            st.error(str(e))
+            plasmid_text = None
+    JOBS = {"insert": "Check an insert (colony PCR)",
+            "detect": "Detect this plasmid",
+            "feature": "Amplify one feature"}
+    words = st.session_state.prompt.lower()
+    # a feature named in the request (KanR, fuGFP ...)
+    named = next((f for f in feats if len(f) >= 3 and f.lower() in words), None)
+    default_job = p.plasmid_job or ("feature" if (p.gene or named) else "insert")
+    pjob = st.radio("What do you need?", list(JOBS), format_func=JOBS.get,
+                    index=list(JOBS).index(default_job), horizontal=True)
+    if pjob in ("insert", "feature") and feats:
+        guess = named
+        if pjob == "insert" and not guess:
+            guess = next((f for f in feats if f.lower() in ("mcs", "multiple cloning site")), None)
+        label = ("Insert (or the cloning site of an empty vector)"
+                 if pjob == "insert" else "Feature")
+        pfeat = st.selectbox(label, feats,
+                             index=feats.index(guess) if guess in feats else 0)
+    if pjob == "insert":
+        ins_len = st.number_input(
+            "Expected insert size, bp (only for an empty vector)",
+            min_value=0, max_value=20000, value=int(p.insert_len or 0), step=50,
+            help="If the file is the finished construct, leave 0: the insert "
+                 "is read from the file.") or None
+    seq_text = ""
+else:
+    seq_text = st.text_area(
+        "Or paste a target sequence (FASTA or raw) — overrides the gene",
+        value=p.sequence or "", height=80)
 
 go = st.button("Design", type="primary", width="stretch")
 
 # ---------------------------------------------------------------- run
 if go:
+    if p.kind == "plasmid" and not plasmid_text:
+        st.error("Upload or paste the plasmid first.")
+        st.stop()
     if not organism.strip():
         st.error("Name an organism, gene family or sequence first.")
         st.stop()
@@ -192,7 +245,13 @@ if go:
         cover_family=cover_family,
         cover_target_pct=cover_pct,
         amr_groups=group_choice.get(gene_list[0] if gene_list else "", "main"),
+        plasmid_text=plasmid_text,
+        plasmid_job=pjob,
+        plasmid_feature=pfeat,
+        insert_len=ins_len,
     )
+    if p.kind == "plasmid":
+        req.host = host.strip() or "Escherichia coli"
 
     status = st.status("Working\u2026", expanded=True)
 
@@ -203,7 +262,7 @@ if go:
     try:
         groups = p.panels or ([{"name": "panel", "genes": gene_list}]
                               if len(gene_list) > 1 else [])
-        if groups and not seq_text.strip():
+        if groups and not seq_text.strip() and p.kind != "plasmid":
             outs = []
             for grp in groups:
                 status.write(f"=== {grp['name']} ===")
@@ -318,6 +377,106 @@ if out and out.get("is_panel"):
     st.caption(
         "Specificity is reported only against the sequences tested. These "
         "are candidate designs and have not been validated at the bench.")
+    st.stop()
+
+def _oligo_table(s_set: dict) -> list:
+    rows = []
+    for label, key in (("Forward", "forward"), ("Reverse", "reverse"),
+                       ("Probe", "probe")):
+        o = s_set.get(key)
+        if o:
+            rows.append({"Oligo": label, "Sequence (5'\u21923')": o["seq"],
+                         "Tm (\u00b0C)": f"{o['tm']}", "GC (%)": o["gc"],
+                         "Length (nt)": o["len"]})
+    return rows
+
+
+def render_plasmid(out: dict) -> None:
+    from primerforge.figures import gel_lanes
+    pl = out["plasmid"]
+    st.subheader(f"{out['organism']} \u00b7 {out['length']} bp")
+    bits = []
+    if pl.get("markers"):
+        bits.append("resistance: " + ", ".join(m["name"] for m in pl["markers"]))
+    if pl.get("universal_sites"):
+        bits.append("standard primer sites: "
+                    + ", ".join(sorted({u["name"] for u in pl["universal_sites"]})))
+    if out.get("host"):
+        bits.append(f"checked against {out['host']} genome")
+    st.caption(" \u00b7 ".join(bits))
+    for n_ in out.get("notes", []):
+        st.caption("\u2022 " + n_)
+    if out["job"] == "insert":
+        reg = out["region"]
+        st.markdown(f"**Insert check around {reg['label']}** "
+                    f"({reg['start']}\u2013{reg['end']}, {reg['length']} bp)")
+        if out.get("standard"):
+            st.markdown("Standard primers you may already have:")
+            st.dataframe([{"Primers": f"{x['left']} + {x['right']}",
+                           "Band with insert (bp)": x["with_insert"],
+                           "Band, empty vector (bp)": x["empty_vector"]}
+                          for x in out["standard"]], hide_index=True, width="stretch")
+        for title, key, lanes_of in (
+                ("Flanking primers (band size shows the insert)", "flanking",
+                 lambda b: [("insert", b["with_insert"]), ("empty", b["empty_vector"])]),
+                ("Orientation primers (band only if the insert is in and the right way round)",
+                 "orientation",
+                 lambda b: [("insert", b["with_insert"]), ("empty", b["empty_vector"]),
+                            ("reversed", b.get("reversed_insert", []))])):
+            rs = out.get(key) or []
+            if not rs:
+                continue
+            st.markdown(f"#### {title}")
+            for i, r in enumerate(rs, 1):
+                with st.container(border=True):
+                    ev = r["evaluation"]
+                    b = r["set"]["bands"]
+                    st.markdown(f"**Set {i}**"
+                                + (" \u00b7 \u26a0\ufe0f " + "; ".join(r["set"]["warnings"])
+                                   if r["set"].get("warnings") else "")
+                                + (f" \u00b7 {len(ev['nontarget_products'])} product(s) "
+                                   "in the host genome" if ev["nontarget_products"] else ""))
+                    st.dataframe(_oligo_table(r["set"]), hide_index=True, width="stretch")
+                    st.html(gel_lanes(lanes_of(b)))
+    else:
+        reg = out.get("region")
+        st.markdown("**Primers inside " + (reg["label"] if reg else "the plasmid") + "**")
+        for i, r in enumerate(out.get("sets") or [], 1):
+            with st.container(border=True):
+                s_ = r["set"]
+                ev = r["evaluation"]
+                st.markdown(f"**Set {i}** \u00b7 {s_['pair']['amplicon_len']} bp at "
+                            f"{s_['plasmid_pos'][0]}\u2013{s_['plasmid_pos'][1]} \u00b7 "
+                            f"overlaps: {', '.join(s_['overlaps']) or 'no labelled feature'}"
+                            + (" \u00b7 shared backbone" if r.get("backbone") else "")
+                            + (f" \u00b7 {len(ev['nontarget_products'])} product(s) in the host"
+                               if ev["nontarget_products"] else " \u00b7 no host products"))
+                st.dataframe(_oligo_table(s_), hide_index=True, width="stretch")
+    from primerforge.report import plasmid_csv, plasmid_html
+    rd = Path(out["run_dir"])
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", out["organism"]).strip("_") or "plasmid"
+    hp = plasmid_html(out, rd / "report.html")
+    cp = plasmid_csv(out, rd / "primers.csv")
+    d1, d2 = st.columns(2)
+    d1.download_button("HTML report", hp.read_bytes(), file_name=f"{safe}_report.html",
+                       mime="text/html", width="stretch")
+    d2.download_button("CSV for ordering", cp.read_bytes(),
+                       file_name=f"{safe}_primers.csv", mime="text/csv",
+                       width="stretch")
+    with st.expander("Features in the file"):
+        st.dataframe([{"Feature": f["label"], "Type": f["type"],
+                       "Start": f["start"], "End": f["end"],
+                       "From": f.get("source", "file")} for f in pl["features"]],
+                     hide_index=True, width="stretch")
+
+
+if out and out.get("kind") == "plasmid":
+    if not out.get("ok"):
+        st.warning(out.get("reason", "nothing designed"))
+        if out.get("feature_names"):
+            st.caption("Features in this file: " + ", ".join(out["feature_names"]))
+    else:
+        render_plasmid(out)
     st.stop()
 
 if out and out.get("needs_choice"):

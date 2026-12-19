@@ -8,11 +8,13 @@ engine over whatever comes back.
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import conserved, degenerate, design, fetch, ispcr, targets, universal
+from . import (conserved, degenerate, design, fetch, ispcr, specific,
+               targets, universal)
 from .rules import for_mode
 
 
@@ -39,6 +41,10 @@ class Request:
     n_genomes: int = 50               # target genomes for organism/gene designs
     gene_choice: str | None = None    # answer to "which gene did you mean?"
     degenerate: str = "auto"          # never | auto | always
+    plasmid_text: str | None = None   # GenBank/FASTA of a plasmid
+    plasmid_job: str = "auto"         # insert | detect | feature
+    plasmid_feature: str | None = None
+    insert_len: int | None = None     # for an empty vector: expected insert
     workdir: Path = Path("runs")
     cache: Path = Path("cache/genomes")
 
@@ -61,6 +67,12 @@ def looks_amr(text: str) -> bool:
     return False
 
 
+PLASMID_RE = re.compile(
+    r"\b(plasmid|vector|colony\s*pcr|p(?:ET|UC|GEX|cDNA|BAD|ACYC|BR322|MAL|GEM|"
+    r"Bluescript|LKO|X330|CDH|LVX|ENTR|DONR|DEST|JET|CR|TZ57R|GFP|EGFP|mCherry)"
+    r"[\w().+-]*)", re.I)
+
+
 def guess_kind(req: Request) -> str:
     """Work out what sort of thing is being targeted, when not told.
 
@@ -68,6 +80,8 @@ def guess_kind(req: Request) -> str:
     without one down another ('organism'). Resistance gene families and
     pasted sequences keep their own paths because their background differs.
     """
+    if req.plasmid_text:
+        return "plasmid"
     if req.kind and req.kind != "auto":
         if req.kind in ("species", "virus"):
             return "gene" if req.gene else "organism"
@@ -178,6 +192,78 @@ def _degenerate_results(t, rules, req, tdb, ndb, n_inc, n_exc, units, unit,
     return out
 
 
+def _specific_results(t, rules, req, tdb, ndb, n_inc, n_exc, units, unit,
+                      say) -> list:
+    """Candidates chosen for the relatives' differences, tested in silico.
+
+    Many Primer3 candidates are drawn (at each masking level), ranked by how
+    many relatives their 3' ends and probe can tell apart (see specific.py),
+    and the best few go through the full in-silico PCR.
+    """
+    nt = t["meta"]["nt_rows"]
+    cons = t["meta"].get("conservation") or []
+    pool, seen = [], set()
+    levels = list(rules.mask_thresholds) if cons else [None]
+    for thr in levels:
+        var = [i for i, c in enumerate(cons) if thr is not None and c < thr]
+        d = design.design(t["seq"], rules, req.mode, max_sets=200,
+                          variable_positions=var or None)
+        for ps in d["sets"]:
+            k = (ps["forward"]["seq"], ps["reverse"]["seq"],
+                 (ps.get("probe") or {}).get("seq"))
+            if k not in seen:
+                seen.add(k)
+                pool.append(ps)
+    ranked = specific.rank(pool, nt)
+    n_units = len({u for u, _ in nt})
+    top = [x for x in ranked if x[1] > 0][:6]
+    if not top:
+        say(f"  no candidate differs from the relatives at a 3' end; the gene "
+            "is too conserved across them to separate here")
+        return []
+    say(f"  {len(pool)} candidates checked against the relatives' copies; "
+        f"best blocks {top[0][1]} of {n_units}; testing {len(top)}")
+    out = []
+    for ps, n_blk, open_units in top:
+        ev = ispcr.evaluate(ps, tdb, ndb, rules, n_targets=n_inc,
+                            n_nontargets=n_exc,
+                            expected_size=ps["pair"]["amplicon_len"],
+                            target_units=units)
+        ev["unit"] = unit
+        out.append({"set": ps, "evaluation": ev, "specific": True,
+                    "blocks": n_blk, "homolog_units": n_units,
+                    "score": ispcr.score(ev, ps, rules),
+                    "template": t["desc"], "region": _slim(t.get("meta")) or None})
+    best = max(out, key=lambda r: r["score"])
+    say(f"  best specificity-aimed set: {best['evaluation']['inclusivity_pct']}% "
+        f"of targets, {len(best['evaluation']['nontarget_products'])} "
+        "non-target product(s)")
+    return out
+
+
+def _promote_specific(results: list, say) -> list:
+    """Lead with a set that keeps relatives out, if the best does not.
+
+    Taken when it detects nearly as many targets (within 5 points) and
+    amplifies fewer non-target genomes.
+    """
+    if not results or results[0]["evaluation"]["exclusivity_ok"]:
+        return results
+    lead = results[0]
+    pct = lambda r: r["evaluation"]["inclusivity_pct"]          # noqa: E731
+    hit = lambda r: len({p["genome"] for p in                   # noqa: E731
+                         r["evaluation"]["nontarget_products"]})
+    cands = [r for r in results if r.get("specific")
+             and pct(r) >= pct(lead) - 5 and hit(r) < hit(lead)]
+    if not cands:
+        return results
+    best = min(cands, key=lambda r: (hit(r), -pct(r), -r["score"]))
+    best["promoted"] = True
+    say(f"  specificity-aimed set ranked first: {hit(best)} non-target "
+        f"genome(s) amplified vs {hit(lead)}")
+    return [best] + [r for r in results if r is not best]
+
+
 def _promote_degenerate(results: list, req, say) -> list:
     """Put the best degenerate design first when it clearly earns it.
 
@@ -218,10 +304,13 @@ def _slim(meta):
     """Template metadata without the per-copy rows (large, design-only)."""
     if not meta:
         return meta
-    return {k: v for k, v in meta.items() if k not in ("rows",)}
+    return {k: v for k, v in meta.items()
+            if k not in ("rows", "nt_rows", "conservation_copies")}
 
 
 def run(req: Request, progress=None) -> dict:
+    if guess_kind(req) == "plasmid":
+        return run_plasmid(req, progress)
     t0 = time.time()
     log: list[str] = []
 
@@ -409,6 +498,13 @@ def run(req: Request, progress=None) -> dict:
                 "region": _slim(t.get("meta")) or None,
             })
         results.extend(t_results)
+        # ---- relatives amplify: aim primers at where they differ
+        nt_rows = (t.get("meta") or {}).get("nt_rows") or []
+        top_plain = max(t_results, key=lambda r: r["score"], default=None)
+        if nt_rows and top_plain and not top_plain["evaluation"]["exclusivity_ok"]:
+            results.extend(_specific_results(t, rules, req, tdb, ndb, n_inc,
+                                             n_exc, units, tgt.include_unit,
+                                             say))
         # ---- IUPAC: only when plain oligos miss strains (or always, if set)
         best_plain = max((r["evaluation"]["inclusivity_pct"] for r in t_results),
                          default=0.0)
@@ -424,6 +520,7 @@ def run(req: Request, progress=None) -> dict:
             results.extend(deg)
     results.sort(key=lambda r: -r["score"])
     results = _promote_degenerate(results, req, say)
+    results = _promote_specific(results, say)
 
     # ---- covering search --------------------------------------------------
     # A diverse family (CTX-M spans several groups) cannot always be caught by
@@ -538,6 +635,8 @@ def run(req: Request, progress=None) -> dict:
 
     kept = results[:max(req.max_sets, 5)]
     # plain and degenerate are shown side by side: keep the best of each
+    if any(r.get("specific") for r in results) and not any(r.get("specific") for r in kept):
+        kept.append(next(r for r in results if r.get("specific")))
     for flag in (True, False):
         if not any(bool(r.get("degenerate")) == flag for r in kept):
             extra_r = next((r for r in results
@@ -982,3 +1081,100 @@ def _group_plan(tgt, results, req, rules, run_dir, dbdir, tdb, ndb, n_exc,
 
 def select_groups_for(req, groups, total):
     return targets.select_groups(groups, total, req.amr_groups)
+
+
+# ==========================================================================
+# Plasmids
+# ==========================================================================
+INSERT_WORDS = ("insert", "colony", "verify", "confirm", "screen", "check",
+                "orientation", "clone")
+
+
+def plasmid_job(req) -> str:
+    j = (req.plasmid_job or "auto").lower()
+    if j != "auto":
+        return j
+    text = f"{req.target} {req.gene or ''}".lower()
+    if any(w in text for w in INSERT_WORDS) or req.insert_len:
+        return "insert"
+    if req.plasmid_feature or req.gene:
+        return "feature"
+    return "detect"
+
+
+def run_plasmid(req, progress=None) -> dict:
+    """Plasmid designs: insert check, plasmid detection, or one feature."""
+    from . import plasmid as pm
+    say = progress or (lambda *_: None)
+    t0 = time.time()
+    run_dir = Path(req.workdir) / time.strftime("%Y%m%d-%H%M%S")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    cache = Path(req.cache)
+    if not req.plasmid_text:
+        return {"ok": False, "kind": "plasmid", "run_dir": str(run_dir),
+                "reason": "paste or upload the plasmid (GenBank or FASTA)"}
+    p = pm.annotate(pm.read_plasmid(req.plasmid_text), cache)
+    L = len(p["seq"])
+    say(f"plasmid {p['name']}: {L} bp, {'circular' if p['circular'] else 'linear'}, "
+        f"{len(p['features'])} features")
+    if p["markers"]:
+        say("  resistance markers: " + ", ".join(m["name"] for m in p["markers"]))
+    if p["universal_sites"]:
+        say("  standard primer sites: " + ", ".join(sorted({u["name"] for u in p["universal_sites"]})))
+    job = plasmid_job(req)
+    host = req.host if req.host is not None else "Escherichia coli"
+    out = {"ok": True, "kind": "plasmid", "job": job, "mode": req.mode,
+           "organism": p["name"], "run_dir": str(run_dir),
+           "plasmid": {k: p[k] for k in ("name", "circular", "features",
+                                         "universal_sites", "markers")},
+           "length": L, "host": host or None, "notes": []}
+    feat_name = req.plasmid_feature or (req.gene if req.gene and not
+                                        fetch.parse_accession_or_sequence(req.gene) else None)
+    feat = pm.find_feature(p, feat_name) if feat_name else None
+    if feat_name and not feat:
+        return {**out, "ok": False,
+                "reason": f"no feature called {feat_name!r} in this plasmid",
+                "feature_names": sorted({f["label"] for f in p["features"]})}
+    if job == "insert":
+        if not feat:
+            # an empty vector: the cloning site, if labelled
+            feat = (pm.find_feature(p, "MCS") or pm.find_feature(p, "multiple cloning")
+                    or pm.find_feature(p, "polylinker"))
+        if not feat:
+            return {**out, "ok": False,
+                    "reason": "say which feature is the insert (or the cloning "
+                              "site of an empty vector)",
+                    "feature_names": sorted({f["label"] for f in p["features"]})}
+        is_site = bool(re.search(r"mcs|cloning|polylinker", feat["label"], re.I))
+        in_file = not is_site
+        say(f"  insert check around {feat['label']} ({feat['start']}..{feat['end']})"
+            + ("" if in_file else f", expected insert {req.insert_len or '?'} bp"))
+        r = pm.insert_check(p, feat["start"], feat["end"], insert_in_file=in_file,
+                            insert_len=req.insert_len, host=host, cache=cache,
+                            workdir=run_dir, max_sets=req.max_sets, say=say)
+        out.update({"region": {**r["region"], "label": feat["label"],
+                               "insert_in_file": in_file},
+                    "flanking": r["flanking"], "orientation": r["orientation"],
+                    "standard": r["standard"]})
+        out["notes"] += r["notes"]
+        if not in_file and req.insert_len:
+            out["notes"].append("Sizes with the insert assume it replaces the "
+                                "whole cloning site; the real band can differ "
+                                "by up to the site's length.")
+    else:
+        rr = pm.detect_or_feature(p, req.mode,
+                                  start=feat["start"] if feat else None,
+                                  end=feat["end"] if feat else None,
+                                  host=host, cache=cache, workdir=run_dir,
+                                  max_sets=req.max_sets, say=say)
+        out.update({"sets": rr["sets"],
+                    "region": ({"start": feat["start"], "end": feat["end"],
+                                "label": feat["label"]} if feat else None)})
+        out["notes"] += rr["notes"]
+    out["seconds"] = round(time.time() - t0)
+    say(f"done in {out['seconds']}s")
+    try:
+        (run_dir / "result.json").write_text(json.dumps(out, default=str))
+    except Exception:                                         # noqa: BLE001
+        pass
+    return out

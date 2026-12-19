@@ -281,3 +281,102 @@ def csv_report(out: dict, path: Path) -> Path:
         w.writeheader()
         w.writerows(rows)
     return path
+
+
+# ==========================================================================
+# Plasmid reports
+# ==========================================================================
+def _plasmid_sets(out: dict):
+    """(section title, job, result) for every set in a plasmid result."""
+    if out.get("job") == "insert":
+        for r in out.get("flanking") or []:
+            yield "Flanking primers (band size shows the insert)", "flanking", r
+        for r in out.get("orientation") or []:
+            yield ("Orientation primers (band only with the insert in the "
+                   "right orientation)"), "orientation", r
+    else:
+        title = "Primers inside " + ((out.get("region") or {}).get("label") or "the plasmid")
+        for r in out.get("sets") or []:
+            yield title, out.get("job", "detect"), r
+
+
+def plasmid_html(out: dict, path: Path) -> Path:
+    from .figures import gel_lanes
+    e = html.escape
+    p = []
+    A = p.append
+    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      f"<title>PrimerForge plasmid report</title><style>{CSS}</style></head><body>")
+    pl = out["plasmid"]
+    A(f"<h1>{e(out['organism'])} &middot; {out['length']} bp</h1>")
+    meta = [f"{'circular' if pl.get('circular') else 'linear'}",
+            f"{'qPCR' if out['mode'] == 'qpcr' else 'conventional PCR'}"]
+    if pl.get("markers"):
+        meta.append("resistance: " + ", ".join(m["name"] for m in pl["markers"]))
+    if out.get("host"):
+        meta.append(f"checked against the {out['host']} genome")
+    A(f"<p class=meta>{e(' · '.join(meta))}</p>")
+    for n in out.get("notes", []):
+        A(f"<div class=adj>{e(n)}</div>")
+    if out.get("job") == "insert":
+        reg = out["region"]
+        A(f"<h2>Insert check around {e(reg['label'])} "
+          f"({reg['start']}&ndash;{reg['end']}, {reg['length']} bp)</h2>")
+        if out.get("standard"):
+            A("<p>Standard primers you may already have:</p><table>"
+              "<tr><th>Primers</th><th>With insert</th><th>Empty vector</th></tr>")
+            for x in out["standard"]:
+                A(f"<tr><td>{e(x['left'])} + {e(x['right'])}</td>"
+                  f"<td>{x['with_insert']} bp</td><td>{x['empty_vector']} bp</td></tr>")
+            A("</table>")
+    last = None
+    i = 0
+    for title, job, r in _plasmid_sets(out):
+        if title != last:
+            A(f"<h2>{e(title)}</h2>")
+            last, i = title, 0
+        i += 1
+        s = r["set"]
+        A(f"<h3>Set {i}</h3><table><tr><th>Oligo</th><th>Sequence (5'&rarr;3')</th>"
+          "<th>Tm</th><th>GC</th><th>nt</th></tr>")
+        for label, o in _oligo_rows(s):
+            A(f"<tr><td>{label}</td><td class=seq>{e(o['seq'])}</td>"
+              f"<td>{o['tm']} &deg;C</td><td>{o['gc']}%</td><td>{o['len']}</td></tr>")
+        A("</table>")
+        for w in s.get("warnings", []):
+            A(f"<div class=adj>{e(w)}</div>")
+        b = s.get("bands")
+        if b:
+            lanes = [("insert", b["with_insert"]), ("empty", b["empty_vector"])]
+            if "reversed_insert" in b:
+                lanes.append(("reversed", b["reversed_insert"]))
+            A(gel_lanes(lanes))
+        else:
+            A(f"<p class=meta>{s['pair']['amplicon_len']} bp at "
+              f"{s['plasmid_pos'][0]}&ndash;{s['plasmid_pos'][1]}; overlaps "
+              f"{e(', '.join(s['overlaps']) or 'no labelled feature')}</p>")
+        ev = r["evaluation"]
+        A(f"<p class=meta>Host genome: "
+          f"{len(ev['nontarget_products'])} product(s)</p>")
+    A("<p class=meta>In-silico predictions; confirm on the bench.</p></body></html>")
+    path.write_text("".join(p))
+    return path
+
+
+def plasmid_csv(out: dict, path: Path) -> Path:
+    rows = []
+    for title, job, r in _plasmid_sets(out):
+        s = r["set"]
+        b = s.get("bands") or {}
+        for role, o in _oligo_rows(s):
+            rows.append({"job": job, "oligo": role, "sequence": o["seq"],
+                         "tm_C": o["tm"], "gc_pct": o["gc"], "length_nt": o["len"],
+                         "band_with_insert": ";".join(map(str, b.get("with_insert", []))),
+                         "band_empty_vector": ";".join(map(str, b.get("empty_vector", []))),
+                         "amplicon_bp": s["pair"]["amplicon_len"]})
+    with open(path, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]) if rows else ["job"])
+        w.writeheader()
+        w.writerows(rows)
+    return path
