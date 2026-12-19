@@ -7,6 +7,7 @@ Examples
   python run.py --target "H. pylori" --gene "urease subunit beta"
   python run.py --target SARS-CoV-2 --gene N
   python run.py --target "Candida auris"            (no gene: finds a region)
+  python run.py --target human --gene GAPDH --rt --mode sybr
   python run.py --plasmid construct.gb --job insert --feature GFP
   python run.py --plasmid pET-28a.gb --job insert --insert-len 1200
   python run.py --plasmid pET-28a.gb --job feature --feature KanR --mode qpcr
@@ -35,7 +36,7 @@ def main(argv=None) -> int:
     # with neither --gene nor --sequence, a specific region is found
     # automatically by scanning the genome
     ap.add_argument("--mode", default="qpcr",
-                    choices=["qpcr", "conventional"])
+                    choices=["qpcr", "sybr", "conventional"])
     ap.add_argument("--targets", type=int, default=50,
                     help="number of target genomes, picked to be diverse "
                          "(default 50; capped by size for large genomes)")
@@ -45,6 +46,9 @@ def main(argv=None) -> int:
                          "miss strains (auto), never, or always try")
     ap.add_argument("--gene-choice",
                     help="when --gene matches several genes, which one")
+    ap.add_argument("--rt", action="store_true",
+                    help="RT-qPCR: design on the gene's mRNA (exon junctions)")
+    ap.add_argument("--variant", help="RT-qPCR: one transcript variant (NM_...)")
     ap.add_argument("--plasmid", type=Path,
                     help="plasmid file (GenBank or FASTA)")
     ap.add_argument("--job", default="auto",
@@ -79,7 +83,8 @@ def main(argv=None) -> int:
                   n_nontarget_species=a.relatives,
                   window=a.window, max_regions=a.regions,
                   extra_nontargets=list(a.also_exclude),
-                  max_sets=a.sets, cache=Path(a.cache))
+                  max_sets=a.sets, cache=Path(a.cache),
+                  rt=a.rt, variant=a.variant)
     if a.plasmid:
         req.plasmid_text = a.plasmid.read_text()
         req.plasmid_job = a.job
@@ -100,6 +105,24 @@ def main(argv=None) -> int:
         for c in out.get("candidates", []):
             print(f"  {c['key']!r:32} {c['product']}  ({c['length']} bp)")
         return 3
+    if out.get("kind") == "rt":
+        from primerforge.report import rt_csv, rt_html
+        if not out.get("ok"):
+            print(f"\n{out.get('reason')}")
+            return 1
+        outdir = Path(a.out)
+        outdir.mkdir(parents=True, exist_ok=True)
+        import re as _re
+        safe = _re.sub(r"[^A-Za-z0-9._-]+", "_", out["organism"]).strip("_")
+        for i, r in enumerate(out["results"], 1):
+            s_ = r["set"]
+            print(f"set {i}: {s_['forward']['seq']}  {s_['reverse']['seq']}  "
+                  f"{(s_.get('probe') or {}).get('seq') or ''}  "
+                  f"{s_['pair']['amplicon_len']} bp  | {s_['rt']['how']}")
+        rpt = rt_html(out, outdir / f"{safe}_rt.html")
+        csvp = rt_csv(out, outdir / f"{safe}_rt.csv")
+        print(f"\nHTML report: {rpt}\nCSV (for ordering): {csvp}")
+        return 0
     if out.get("kind") == "plasmid":
         from primerforge.report import plasmid_csv, plasmid_html
         if not out.get("ok"):

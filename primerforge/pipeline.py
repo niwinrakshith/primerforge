@@ -45,6 +45,8 @@ class Request:
     plasmid_job: str = "auto"         # insert | detect | feature
     plasmid_feature: str | None = None
     insert_len: int | None = None     # for an empty vector: expected insert
+    rt: bool = False                  # RT-qPCR: design on transcripts
+    variant: str | None = None        # one transcript variant (NM_...)
     workdir: Path = Path("runs")
     cache: Path = Path("cache/genomes")
 
@@ -52,6 +54,15 @@ class Request:
 # --------------------------------------------------------------------------
 AMR_HINT = ("bla", "mcr-", "van", "erm", "tet", "aac(", "aph(", "ant(",
             "sul", "dfr", "qnr", "oxa", "ndm", "kpc", "vim", "imp", "ctx-m")
+
+
+def mode_label(mode: str) -> str:
+    m = (mode or "").lower()
+    if m.startswith("q"):
+        return "qpcr"
+    if m.startswith("s") or m in ("evagreen", "dye"):
+        return "sybr"
+    return "conventional"
 
 
 def looks_amr(text: str) -> bool:
@@ -311,6 +322,8 @@ def _slim(meta):
 def run(req: Request, progress=None) -> dict:
     if guess_kind(req) == "plasmid":
         return run_plasmid(req, progress)
+    if req.rt:
+        return run_rt(req, progress)
     t0 = time.time()
     log: list[str] = []
 
@@ -680,7 +693,7 @@ def run(req: Request, progress=None) -> dict:
         "template_gc": gc_seen[0] if gc_seen else None,
         "adjustments": adjustments,
         "notes": tgt.notes + mask_notes,
-        "mode": "qpcr" if req.mode.lower().startswith("q") else "conventional",
+        "mode": mode_label(req.mode),
         "include_unit": tgt.include_unit,
         "exclude_unit": tgt.exclude_unit,
         "target_genomes": [{"accession": k, "file": str(v)}
@@ -812,7 +825,7 @@ def run_panel(targets_spec: list, base: Request, progress=None) -> dict:
     return {
         "ok": True,
         "is_panel": True,
-        "mode": "qpcr" if base.mode.lower().startswith("q") else "conventional",
+        "mode": mode_label(base.mode),
         "assays": [a.__dict__ for a in assays],
         "panel": check,
         "runs": runs,
@@ -1175,6 +1188,49 @@ def run_plasmid(req, progress=None) -> dict:
     say(f"done in {out['seconds']}s")
     try:
         (run_dir / "result.json").write_text(json.dumps(out, default=str))
+    except Exception:                                         # noqa: BLE001
+        pass
+    return out
+
+
+# ==========================================================================
+# RT-qPCR
+# ==========================================================================
+def run_rt(req, progress=None) -> dict:
+    """Primers on mRNA: across exon junctions where the gene has introns."""
+    from . import rna
+    say = progress or (lambda *_: None)
+    t0 = time.time()
+    run_dir = Path(req.workdir) / time.strftime("%Y%m%d-%H%M%S")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    ispcr.require_blast()
+    if not req.gene:
+        return {"ok": False, "kind": "rt", "run_dir": str(run_dir),
+                "reason": "name the gene (for example: RT-qPCR for human GAPDH)"}
+    try:
+        r = rna.design_rt(req.gene, req.target, req.mode, Path(req.cache),
+                          run_dir, variant=req.variant, max_sets=req.max_sets,
+                          say=say)
+    except rna.GeneNotFound as e:
+        return {"ok": False, "kind": "rt", "run_dir": str(run_dir),
+                "reason": str(e)}
+    g = r["gene"]
+    out = {"ok": bool(r["results"]), "kind": "rt", "mode": mode_label(req.mode),
+           "organism": f"{g['organism']} {g['symbol']}",
+           "gene": g, "reference": r["reference"], "variants": r["variants"],
+           "all_variants": r["all_variants"], "noncoding": r["noncoding"],
+           "exons": r["exons"], "junctions": r["junctions"],
+           "results": r["results"], "notes": r["notes"],
+           "genome_checked": r["genome_checked"],
+           "template": f"{r['reference']} ({g['symbol']} mRNA)",
+           "run_dir": str(run_dir), "seconds": round(time.time() - t0)}
+    if not out["ok"]:
+        out["reason"] = ("Primer3 found no set that meets the rules on this "
+                         "transcript")
+    say(f"done in {out['seconds']}s")
+    try:
+        (run_dir / "result.json").write_text(json.dumps(
+            {k: v for k, v in out.items() if k != "ctx"}, default=str))
     except Exception:                                         # noqa: BLE001
         pass
     return out

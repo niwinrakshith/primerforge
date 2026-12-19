@@ -144,6 +144,8 @@ def questions_for(p, cache: Path, probe_data: bool = True) -> list:
             options=[
                 Option("qPCR with probe", "qpcr",
                        "70-150 bp, hydrolysis probe, one dye per target"),
+                Option("qPCR with SYBR Green (no probe)", "sybr",
+                       "cheaper; specificity from a melt curve"),
                 Option("Conventional PCR", "conventional",
                        "100-800 bp, read on a gel, no probe"),
             ],

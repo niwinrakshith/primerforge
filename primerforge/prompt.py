@@ -124,12 +124,91 @@ def _description(text: str, organism: str | None) -> str | None:
     return best
 
 
+RT_WORDS = re.compile(r"\b(rt-?qpcr|rt-?pcr|reverse transcription|reverse "
+                      r"transcriptase|mrna|cdna|transcript|expression|"
+                      r"gene expression|transcriptional)\b", re.I)
+VARIANT_RE = re.compile(r"\b([NX][MR]_\d+(?:\.\d+)?)\b")
+# organisms whose genes are looked up in NCBI Gene by symbol
+COMMON_NAME_CANON = {
+    "human": "human", "humans": "human", "mouse": "mouse", "mice": "mouse",
+    "murine": "mouse", "rat": "rat", "zebrafish": "zebrafish",
+    "yeast": "yeast", "drosophila": "Drosophila melanogaster",
+    "fruit fly": "Drosophila melanogaster", "worm": "Caenorhabditis elegans",
+    "c elegans": "Caenorhabditis elegans", "c. elegans": "Caenorhabditis elegans",
+    "chicken": "chicken", "pig": "pig", "porcine": "pig", "cow": "cow",
+    "bovine": "cow", "dog": "dog", "canine": "dog", "rhesus": "rhesus",
+    "macaque": "macaque", "hamster": "hamster", "cho cell": "hamster",
+    "cho cells": "hamster", "arabidopsis": "arabidopsis", "rice": "rice",
+    "xenopus": "xenopus", "frog": "frog", "sheep": "sheep", "horse": "horse",
+    "rabbit": "rabbit",
+}
+
+RT_ORGANISMS = re.compile(
+    r"\b(human|humans|mouse|mice|murine|rat|zebrafish|yeast|drosophila|"
+    r"fruit fly|c\.? ?elegans|worm|chicken|pig|porcine|cow|bovine|dog|canine|"
+    r"rhesus|macaque|hamster|cho cells?|arabidopsis|rice|xenopus|frog|sheep|"
+    r"horse|rabbit)\b", re.I)
+
+
 PLASMID_WORDS = re.compile(
     r"\b(plasmid|vector|colony\s*pcr|insert)\b|\b(p(?:ET|UC|GEX|cDNA|BAD|ACYC|"
     r"BR322|MAL|GEM|Bluescript|LKO|X330|CDH|LVX|ENTR|DONR|DEST|JET)[\w().+-]*)", re.I)
 INSERT_LEN = re.compile(r"(\d+(?:\.\d+)?)\s*(kb|bp)\s*(?:long\s*)?insert|"
                         r"insert\s*(?:of|is|size|length)?\s*(?:~|about)?\s*"
                         r"(\d+(?:\.\d+)?)\s*(kb|bp)", re.I)
+
+
+# a gene symbol as NCBI writes it: GAPDH, ACTB, Il6, Actb, ACT1, Hprt1,
+# PF3D7_1246200, CYP3A4. Not an English word, not an assay word.
+GENE_SYMBOL = re.compile(
+    r"\b([A-Z][A-Z0-9]{1,9}(?:_[A-Z0-9]+)*|[A-Z][a-z]{1,6}\d{1,3}[a-z]?)\b")
+MIXED_SYMBOL = re.compile(r"\b([A-Z][a-z]{2,6})\b")
+_NOT_SYMBOLS = {"PCR", "RT", "QPCR", "DNA", "RNA", "MRNA", "CDNA", "SYBR",
+                "TAQMAN", "NCBI", "FAM", "HEX", "ROX", "BP", "KB", "GC", "TM",
+                "AMR", "WGS", "PRIMER", "PROBE", "GENE", "USE", "FOR", "AND",
+                "THE", "ALL", "NEW", "ONE", "TWO", "VIC", "CY5", "UTR",
+                "ORF", "ATG", "PAM", "PBS", "LOD", "EXPRESSION"}
+
+
+def _rt_prepass(p: "Parsed", text: str) -> None:
+    """Decide early whether this is an mRNA (RT-qPCR) request, and if so
+    read the organism and the gene symbol, before the generic heuristics
+    mistake the organism's common name for a species."""
+    if p.sequence or p.kind == "amr" or PLASMID_WORDS.search(text):
+        return
+    rt_word = RT_WORDS.search(text)
+    om = RT_ORGANISMS.search(text)
+    organism = None
+    if om:
+        organism = COMMON_NAME_CANON.get(om.group(0).lower(), om.group(0))
+    else:
+        bm = BINOMIAL.search(text)
+        if bm and bm.group(2) not in STOP:
+            organism = _clean_species(f"{bm.group(1)} {bm.group(2)}")
+    if not organism:
+        return
+    org_words = {w.lower() for w in re.split(r"[\s-]+", organism)}
+
+    def ok(g: str) -> bool:
+        return not (g.upper() in _NOT_SYMBOLS or g.lower() in STOP
+                    or g.lower() in org_words or VARIANT_RE.match(g))
+
+    symbol = next((m.group(1) for m in GENE_SYMBOL.finditer(text)
+                   if ok(m.group(1))), None)
+    if symbol is None:
+        # mouse-style symbols with no digit: Actb, Gapdh, Hprt
+        symbol = next((m.group(1) for m in MIXED_SYMBOL.finditer(text)
+                       if ok(m.group(1))), None)
+    if not (rt_word or (om and symbol)):
+        return
+    p.rt = True
+    p.target = organism
+    if symbol:
+        p.gene = symbol
+        p.genes = [symbol] + [g for g in p.genes if g != symbol]
+    vm = VARIANT_RE.search(text)
+    if vm:
+        p.variant = vm.group(1)
 
 
 @dataclass
@@ -149,6 +228,8 @@ class Parsed:
     uncertain: list = field(default_factory=list)
     plasmid_job: str | None = None
     insert_len: int | None = None
+    rt: bool = False
+    variant: str | None = None
 
     def summary(self) -> str:
         bits = []
@@ -160,8 +241,16 @@ class Parsed:
             bits.append(f"**{job}**")
             if self.insert_len:
                 bits.append(f"insert **{self.insert_len} bp**")
-            bits.append("**qPCR with probe**" if self.mode == "qpcr"
+            bits.append("**qPCR with probe**" if self.mode == "qpcr" else
+                        "**qPCR, SYBR Green**" if self.mode == "sybr"
                         else "**conventional PCR**")
+            return "; ".join(bits)
+        if self.rt:
+            label = {"qpcr": "RT-qPCR with probe", "sybr": "RT-qPCR, SYBR Green"}.get(
+                self.mode, "RT-PCR")
+            bits = [f"**{self.gene}** mRNA in **{self.target}**", f"**{label}**"]
+            if self.variant:
+                bits.append(f"variant **{self.variant}**")
             return "; ".join(bits)
         if self.kind == "amr":
             bits.append("**resistance gene** target")
@@ -181,7 +270,9 @@ class Parsed:
         else:
             bits.append("**no gene named** — a specific region will be "
                         "searched for automatically")
-        bits.append(f"**{'qPCR with probe' if self.mode == 'qpcr' else 'conventional PCR'}**")
+        label = {"qpcr": "qPCR with probe", "sybr": "qPCR, SYBR Green"}.get(
+            self.mode, "conventional PCR")
+        bits.append(f"**{label}**")
         if self.extra_nontargets:
             bits.append("also excluding " + ", ".join(self.extra_nontargets))
         return "; ".join(bits)
@@ -219,12 +310,22 @@ def parse(text: str) -> Parsed:
     low = t.lower()
 
     # ---- mode
-    if any(w in low for w in CONV_WORDS) and not any(w in low for w in QPCR_WORDS):
+    if any(w in low for w in ("sybr", "evagreen", "eva green", "no probe",
+                              "without probe", "intercalating")):
+        p.mode = "sybr"
+    elif any(w in low for w in CONV_WORDS) and not any(w in low for w in QPCR_WORDS):
         p.mode = "conventional"
     elif any(w in low for w in QPCR_WORDS):
         p.mode = "qpcr"
     else:
         p.uncertain.append("assay type not stated — assuming qPCR with probe")
+
+    # ---- RT-qPCR: an organism's gene, designed on its mRNA
+    _rt_prepass(p, t)
+    if p.rt:
+        # keep the organism word out of the gene heuristics below
+        t = RT_ORGANISMS.sub(" ", t)
+        low = t.lower()
 
     # ---- organism
     m = TAXID.search(t)
@@ -233,7 +334,7 @@ def parse(text: str) -> Parsed:
         # remove the phrase so "taxid" is not then read as a gene name
         t = TAXID.sub(" ", t)
         low = t.lower()
-    else:
+    elif not p.target:
         for mm in BINOMIAL.finditer(t):
             cand = _clean_species(f"{mm.group(1)} {mm.group(2)}")
             if mm.group(2) in STOP:
@@ -404,6 +505,11 @@ def parse(text: str) -> Parsed:
             if name not in p.extra_nontargets:
                 p.extra_nontargets.append(name)
 
+    if p.rt and not p.gene:
+        p.rt = False
+        p.uncertain.append("name the gene for an RT-qPCR assay "
+                           "(for example: RT-qPCR for human GAPDH)")
+
     # ---- plasmids: the sequence comes from a file; read the job here
     pm = PLASMID_WORDS.search(t)
     if pm and not p.panels and p.kind != "amr":
@@ -450,6 +556,9 @@ def to_request(p: Parsed, **overrides):
         kw["n_genomes"] = max(3, min(50, p.n_target_genomes))
     if p.n_nontarget_species is not None:
         kw["n_nontarget_species"] = p.n_nontarget_species
+    if p.rt:
+        kw["rt"] = True
+        kw["variant"] = p.variant
     if p.kind == "plasmid":
         kw["plasmid_job"] = p.plasmid_job or "auto"
         kw["insert_len"] = p.insert_len

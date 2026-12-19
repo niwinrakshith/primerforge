@@ -39,6 +39,8 @@ Then type what you want, for example:
 - `Plasmodium falciparum 18S rRNA qpcr`
 - `qPCR for Candida auris` — no gene, so a specific region is found for you
 - `qpcr primers for Enterobacteriaceae panel - blandm, blakpc, oxa-48like, ctx-m`
+- `RT-qPCR for human GAPDH` — mRNA, across an exon junction
+- `qPCR for mouse Il6 mRNA, SYBR green`
 - `colony PCR to check my insert in pET-28a` — then upload the plasmid file
 - `qPCR for KanR in my plasmid`
 
@@ -64,6 +66,10 @@ python run.py --target "Candida auris"                      # no gene
 | `--targets N` | 50 | target genomes, picked to be diverse (capped by size for big genomes) |
 | `--degenerate` | `auto` | IUPAC bases: `auto` (only when plain primers miss strains), `never`, `always` |
 | `--gene-choice` | — | which gene, when `--gene` matches several |
+| `--mode` | `qpcr` | `qpcr`, `sybr` (no probe) or `conventional` |
+| `--rt` | off | RT-qPCR: design on the gene's mRNA (exon junctions) |
+| `--variant` | — | one transcript variant (NM_...) |
+| `--plasmid FILE` | — | plasmid GenBank/FASTA; with `--job`, `--feature`, `--insert-len` |
 | `--relatives N` | 6 | close relative species used as non-targets |
 | `--also-exclude ...` | — | extra non-target organisms by name or taxid |
 | `--sets N` | 5 | candidate sets to design |
@@ -129,6 +135,34 @@ every strain has **at least one** copy carrying it, because one copy is
 enough to amplify. *P. falciparum* carries two 18S types that differ from
 each other; counted per copy, its species-specific positions looked variable
 and were masked away.
+
+## RT-qPCR (mRNA)
+
+Name an organism's gene — `RT-qPCR for human GAPDH`, `qPCR for mouse Il6
+mRNA`, `RT-qPCR for Candida albicans ACT1` — and the design is made on the
+transcript, not the genome. Common names work (human, mouse, rat, yeast,
+zebrafish, CHO ...).
+
+1. The gene comes from NCBI Gene with every transcript variant and its
+   genomic locus.
+2. Exons are found by aligning each transcript back to the locus; exons too
+   short for BLAST are found by exact match (yeast *ACT1* starts with a 9 nt
+   exon; human GAPDH has one too).
+3. Primers are kept on the parts shared by every variant, unless you name
+   one variant (`variant NM_002046.7`).
+4. Genomic DNA is excluded in one of two ways, best first:
+   - a primer **spans an exon-exon junction** (at least 7 nt on its 5' side,
+     4 nt on its 3' side), so it cannot bind genomic DNA at all
+   - the primers sit in **different exons**, and the in-silico PCR measures
+     what genomic DNA would give
+5. Every set is run against the gene's variants, every other transcript of
+   the organism (paralogs and transcribed pseudogenes), the gene's own locus
+   and, for small genomes, the whole genome.
+6. The report says which junction each set uses, which variants it detects
+   and the genomic-DNA product size.
+
+**SYBR Green** is a third assay type alongside qPCR-with-probe and
+conventional PCR: qPCR-sized products, no probe.
 
 ## Plasmids
 
@@ -249,6 +283,7 @@ primerforge/genes.py       find a gene by name or description, collect copies, a
 primerforge/degenerate.py  IUPAC degenerate oligos
 primerforge/specific.py    aim primers at where relatives differ
 primerforge/plasmid.py     plasmid files, circular coordinates, insert checks
+primerforge/rna.py         transcripts, exon maps, junction-spanning primers
 primerforge/conserved.py   automatic region search
 primerforge/design.py      Primer3 wrapper, probe post-checks
 primerforge/ispcr.py       BLAST in-silico PCR, scoring
@@ -293,6 +328,16 @@ reports/                   HTML and CSV output
 | pET-28a + GFP insert | flanking 989 / 263 bp; orientation pair: band only with the insert the right way round | T7 promoter + terminator: 983 / 257 bp |
 | pET-28a, KanR qPCR | inside KanR, no E. coli product | — |
 | pUC19 (unlabelled NCBI record) | blaTEM and M13 sites recognised; M13 pair 103 bp empty | — |
+
+### Day 5 (RT-qPCR)
+
+| Target | App's best set | Published primers, same transcripts |
+|---|---|---|
+| human GAPDH | spans the exon 8–9 junction, 5/5 variants, **no genomic product** | PrimerBank 378404907c1: spans exon 4–5, 5/5 variants, gDNA 284 bp |
+| human ACTB | spans exon 5–6, no genomic product | PrimerBank 4501885a1: both primers in one exon, gDNA 250 bp, also amplifies other actins |
+| mouse Actb | spans exon 4–5, no genomic product | PrimerBank 6671509a1: different exons, gDNA 241 bp, also amplifies one paralog |
+| yeast ACT1 | spans the exon 1–2 junction (9 nt first exon) | — |
+| *Candida albicans* ACT1 | spans exon 1–2, no genomic product | — |
 
 The 16S case is the control. If a 16S assay came back "clean", the specificity
 check would be broken.

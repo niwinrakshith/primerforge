@@ -311,7 +311,7 @@ def plasmid_html(out: dict, path: Path) -> Path:
     pl = out["plasmid"]
     A(f"<h1>{e(out['organism'])} &middot; {out['length']} bp</h1>")
     meta = [f"{'circular' if pl.get('circular') else 'linear'}",
-            f"{'qPCR' if out['mode'] == 'qpcr' else 'conventional PCR'}"]
+            {'qpcr': 'qPCR', 'sybr': 'qPCR, SYBR Green'}.get(out['mode'], 'conventional PCR')]
     if pl.get("markers"):
         meta.append("resistance: " + ", ".join(m["name"] for m in pl["markers"]))
     if out.get("host"):
@@ -377,6 +377,93 @@ def plasmid_csv(out: dict, path: Path) -> Path:
                          "amplicon_bp": s["pair"]["amplicon_len"]})
     with open(path, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0]) if rows else ["job"])
+        w.writeheader()
+        w.writerows(rows)
+    return path
+
+
+# ==========================================================================
+# RT-qPCR reports
+# ==========================================================================
+def rt_html(out: dict, path: Path) -> Path:
+    e = html.escape
+    p = []
+    A = p.append
+    g = out["gene"]
+    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      f"<title>PrimerForge RT-qPCR report</title><style>{CSS}</style></head><body>")
+    A(f"<h1>{e(g['symbol'])} &middot; {e(g['organism'])}</h1>")
+    label = {"qpcr": "RT-qPCR with probe", "sybr": "RT-qPCR, SYBR Green"}.get(
+        out["mode"], "RT-PCR")
+    A(f"<p class=meta>{e(g['description'])} &middot; GeneID {g['gene_id']} "
+      f"&middot; {label} &middot; designed on {e(out['reference'])} &middot; "
+      f"{len(out['exons'])} exons, {len(out['junctions'])} exon-exon junctions</p>")
+    if len(out["all_variants"]) > 1:
+        A(f"<p class=meta>Transcript variants: "
+          f"{e(', '.join(out['all_variants']))}</p>")
+    for n in out.get("notes", []):
+        A(f"<div class=adj>{e(n)}</div>")
+    for i, r in enumerate(out["results"], 1):
+        s = r["set"]
+        ev = r["evaluation"]
+        rt = s["rt"]
+        A(f"<h2>Set {i} &middot; score {r['score']} &middot; "
+          f"{s['pair']['amplicon_len']} bp</h2>")
+        A(f"<p><strong>{e(rt['how'])}</strong></p>")
+        A("<table><tr><th>Oligo</th><th>Sequence (5'&rarr;3')</th><th>Tm</th>"
+          "<th>GC</th><th>nt</th></tr>")
+        for lab, o in _oligo_rows(s):
+            A(f"<tr><td>{lab}</td><td class=seq>{e(o['seq'])}</td>"
+              f"<td>{o['tm']} &deg;C</td><td>{o['gc']}%</td><td>{o['len']}</td></tr>")
+        A("</table>")
+        gd = (", ".join(f"{x} bp" for x in rt["gdna_products"])
+              if rt["gdna_products"] else "no product")
+        A(f"<p class=meta>Detects {ev['inclusivity_n']}/"
+          f"{ev['inclusivity_total']} transcript variant(s) &middot; "
+          f"genomic DNA: {gd}</p>")
+        if ev["nontarget_products"]:
+            others = sorted({q["genome"].split("|")[0]
+                             for q in ev["nontarget_products"]})
+            A(f"<div class=adj>Also amplifies: {e(', '.join(others[:8]))}</div>")
+        for w in s.get("warnings", []):
+            A(f"<div class=adj>{e(w)}</div>")
+    A("<h2>Exon map</h2><table><tr><th>Exon</th><th>On the transcript</th>"
+      "<th>Length (nt)</th></tr>")
+    for i, x in enumerate(out["exons"], 1):
+        A(f"<tr><td>{i}</td><td>{x['t0']}&ndash;{x['t1']}</td>"
+          f"<td>{x['t1'] - x['t0'] + 1}</td></tr>")
+    A("</table>")
+    if out["junctions"]:
+        A("<table><tr><th>Junction</th><th>Transcript position</th>"
+          "<th>Intron (bp)</th></tr>")
+        for j in out["junctions"]:
+            A(f"<tr><td>exon {j['exons'][0]}&ndash;{j['exons'][1]}</td>"
+              f"<td>{j['pos']}</td><td>{j['intron']}</td></tr>")
+        A("</table>")
+    A("<p class=meta>In-silico predictions; confirm on the bench. Always run a "
+      "no-RT control.</p></body></html>")
+    path.write_text("".join(p))
+    return path
+
+
+def rt_csv(out: dict, path: Path) -> Path:
+    rows = []
+    for i, r in enumerate(out["results"], 1):
+        s = r["set"]
+        rt = s["rt"]
+        for role, o in _oligo_rows(s):
+            rows.append({
+                "set": i, "gene": out["gene"]["symbol"],
+                "organism": out["gene"]["organism"], "oligo": role,
+                "sequence": o["seq"], "tm_C": o["tm"], "gc_pct": o["gc"],
+                "length_nt": o["len"], "amplicon_bp": s["pair"]["amplicon_len"],
+                "gdna_control": rt["how"],
+                "gdna_product_bp": ";".join(str(x) for x in rt["gdna_products"]),
+                "variants_detected": r["evaluation"]["inclusivity_n"],
+                "variants_total": r["evaluation"]["inclusivity_total"]})
+    with open(path, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]) if rows else ["set"])
         w.writeheader()
         w.writerows(rows)
     return path

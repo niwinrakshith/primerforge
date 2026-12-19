@@ -26,8 +26,8 @@ EXAMPLES = [
      "qPCR for Helicobacter pylori glmM gene"),
     ("Gene by description",
      "conventional PCR for the urease gene of H. pylori"),
-    ("Virus",
-     "qPCR for SARS-CoV-2 N gene"),
+    ("RT-qPCR (mRNA)",
+     "RT-qPCR for human GAPDH"),
     ("No gene \u2014 find one",
      "qPCR for Candida auris"),
 ]
@@ -129,9 +129,10 @@ with st.expander("Settings"):
         "Gene or genes, comma separated (blank = find a region)",
         value="" if p.sequence else ", ".join(p.genes))
     mode = c1.selectbox(
-        "Assay", ["qpcr", "conventional"],
-        index=0 if p.mode == "qpcr" else 1,
-        format_func=lambda m: ("qPCR with probe" if m == "qpcr"
+        "Assay", ["qpcr", "sybr", "conventional"],
+        index=["qpcr", "sybr", "conventional"].index(p.mode if p.mode in ("qpcr", "sybr", "conventional") else "qpcr"),
+        format_func=lambda m: ("qPCR with probe" if m == "qpcr" else
+                               "qPCR, SYBR Green (no probe)" if m == "sybr"
                                else "Conventional PCR"))
     sets = c2.slider("Candidate sets", 1, 10, 5)
     n_t = c1.slider("Target genomes", 3, 50, min(50, p.n_target_genomes or 50),
@@ -249,6 +250,8 @@ if go:
         plasmid_job=pjob,
         plasmid_feature=pfeat,
         insert_len=ins_len,
+        rt=p.rt,
+        variant=p.variant,
     )
     if p.kind == "plasmid":
         req.host = host.strip() or "Escherichia coli"
@@ -468,6 +471,78 @@ def render_plasmid(out: dict) -> None:
                        "Start": f["start"], "End": f["end"],
                        "From": f.get("source", "file")} for f in pl["features"]],
                      hide_index=True, width="stretch")
+
+
+def render_rt(out: dict) -> None:
+    g = out["gene"]
+    st.subheader(f"{g['symbol']} \u00b7 {g['organism']}")
+    bits = [g["description"], f"GeneID {g['gene_id']}",
+            {"qpcr": "RT-qPCR with probe", "sybr": "RT-qPCR, SYBR Green"}.get(
+                out["mode"], "RT-PCR"),
+            f"designed on {out['reference']}",
+            f"{len(out['exons'])} exons, {len(out['junctions'])} junctions"]
+    st.caption(" \u00b7 ".join(b for b in bits if b))
+    if len(out["all_variants"]) > 1:
+        st.caption("Transcript variants: " + ", ".join(out["all_variants"]))
+    for n_ in out.get("notes", []):
+        st.caption("\u2022 " + n_)
+    for i, r in enumerate(out["results"], 1):
+        s_ = r["set"]
+        ev = r["evaluation"]
+        rt = s_["rt"]
+        with st.container(border=True):
+            st.markdown(
+                f"**Set {i}** \u00b7 score {r['score']} \u00b7 "
+                f"{s_['pair']['amplicon_len']} bp"
+                + ("  \u2b50 best" if i == 1 else ""))
+            st.markdown(("\u2705 " if rt["junction"] or not rt["gdna_products"]
+                         else "\u26a0\ufe0f ") + rt["how"])
+            st.dataframe(_oligo_table(s_), hide_index=True, width="stretch")
+            line = [f"detects {ev['inclusivity_n']}/{ev['inclusivity_total']} "
+                    "transcript variant(s)"]
+            line.append("genomic DNA: "
+                        + (", ".join(f"{x} bp" for x in rt["gdna_products"])
+                           if rt["gdna_products"] else "no product"))
+            if ev["nontarget_products"]:
+                others = sorted({q["genome"].split("|")[0]
+                                 for q in ev["nontarget_products"]})
+                line.append("also amplifies " + ", ".join(others[:5])
+                            + (" \u2026" if len(others) > 5 else ""))
+            elif out.get("transcriptome_checked", True):
+                line.append("no other transcript of this organism")
+            st.caption(" \u00b7 ".join(line))
+            for w in s_.get("warnings", []):
+                st.caption("\u26a0\ufe0f " + w)
+    with st.expander("Exon map"):
+        st.dataframe([{"Exon": i, "On the transcript": f"{e['t0']}\u2013{e['t1']}",
+                       "Length (nt)": e["t1"] - e["t0"] + 1}
+                      for i, e in enumerate(out["exons"], 1)],
+                     hide_index=True, width="stretch")
+        if out["junctions"]:
+            st.dataframe([{"Junction": f"exon {j['exons'][0]}\u2013{j['exons'][1]}",
+                           "At transcript position": j["pos"],
+                           "Intron (bp)": j["intron"]} for j in out["junctions"]],
+                         hide_index=True, width="stretch")
+
+
+if out and out.get("kind") == "rt":
+    if not out.get("ok"):
+        st.warning(out.get("reason", "nothing designed"))
+    else:
+        render_rt(out)
+        from primerforge.report import rt_csv, rt_html
+        rd = Path(out["run_dir"])
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", out["organism"]).strip("_") or "rt"
+        hp = rt_html(out, rd / "report.html")
+        cp = rt_csv(out, rd / "primers.csv")
+        d1, d2 = st.columns(2)
+        d1.download_button("HTML report", hp.read_bytes(),
+                           file_name=f"{safe}_report.html", mime="text/html",
+                           width="stretch")
+        d2.download_button("CSV for ordering", cp.read_bytes(),
+                           file_name=f"{safe}_primers.csv", mime="text/csv",
+                           width="stretch")
+    st.stop()
 
 
 if out and out.get("kind") == "plasmid":

@@ -52,6 +52,9 @@ class Rules:
 
 QPCR = Rules()
 CONVENTIONAL = Rules(amplicon=(100, 800))
+# SYBR Green / intercalating dye: qPCR-sized products, no probe; a melt
+# curve rather than a probe gives specificity, so short products are kept
+SYBR = Rules(amplicon=(70, 200))
 
 
 def for_mode(mode: str) -> Rules:
@@ -60,6 +63,8 @@ def for_mode(mode: str) -> Rules:
         return QPCR
     if m in ("conv", "conventional", "pcr", "endpoint"):
         return CONVENTIONAL
+    if m in ("sybr", "sybrgreen", "evagreen", "intercalating", "dye"):
+        return SYBR
     raise ValueError(f"unknown mode: {mode!r} (use 'qpcr' or 'conventional')")
 
 

@@ -111,7 +111,8 @@ def _runs(positions: list, merge_gap: int = 0) -> list:
 def design(template: str, rules: Rules, mode: str,
            max_sets: int = 10, target_region: tuple | None = None,
            variable_positions: list | None = None,
-           extra_seq_args: dict | None = None) -> dict:
+           extra_seq_args: dict | None = None,
+           extra_global_args: dict | None = None) -> dict:
     """Design primer (and probe) sets on one template.
 
     Returns {'sets': [...], 'explain': {...}}. Sets failing a post-check carry
@@ -147,6 +148,8 @@ def design(template: str, rules: Rules, mode: str,
         # e.g. SEQUENCE_PRIMER_PAIR_OK_REGION_LIST: where each primer may sit
         seq_args.update(extra_seq_args)
     gargs = _global_args(rules, mode)
+    if extra_global_args:
+        gargs.update(extra_global_args)
     if max_sets * 2 > gargs.get("PRIMER_NUM_RETURN", 0):
         # callers that rank many candidates themselves ask for more
         gargs["PRIMER_NUM_RETURN"] = max_sets * 2
