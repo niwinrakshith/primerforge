@@ -47,6 +47,14 @@ class Request:
     insert_len: int | None = None     # for an empty vector: expected insert
     rt: bool = False                  # RT-qPCR: design on transcripts
     variant: str | None = None        # one transcript variant (NM_...)
+    clone: bool = False               # cloning primers
+    clone_method: str = "auto"        # restriction | gibson | goldengate
+    insert_text: str | None = None    # the fragment to clone (FASTA/GenBank)
+    insert_feature: str | None = None
+    vector_text: str | None = None    # the destination vector
+    tag: str | None = None            # fuse to this vector tag (His, GST ...)
+    tag_position: str = "n"           # n | c | none
+    enzymes: list = field(default_factory=list)
     workdir: Path = Path("runs")
     cache: Path = Path("cache/genomes")
 
@@ -324,6 +332,8 @@ def run(req: Request, progress=None) -> dict:
         return run_plasmid(req, progress)
     if req.rt:
         return run_rt(req, progress)
+    if req.clone:
+        return run_clone(req, progress)
     t0 = time.time()
     log: list[str] = []
 
@@ -1231,6 +1241,148 @@ def run_rt(req, progress=None) -> dict:
     try:
         (run_dir / "result.json").write_text(json.dumps(
             {k: v for k, v in out.items() if k != "ctx"}, default=str))
+    except Exception:                                         # noqa: BLE001
+        pass
+    return out
+
+
+# ==========================================================================
+# Cloning
+# ==========================================================================
+def insert_from_gene(organism: str, gene: str, cache: Path, say) -> dict:
+    """One real copy of a gene, from the organism's reference genome.
+
+    Cloning needs an actual sequence, not the consensus a detection assay
+    is designed on.
+    """
+    from . import genes as gn
+    tax = fetch.resolve_taxon(organism)
+    acc = fetch.reference_accession(tax["tax_id"])
+    if not acc:
+        raise fetch.FetchError(f"no reference genome for {tax['organism_name']}")
+    got = fetch.download_genome(acc, cache, want_gff=True)
+    if not got.get("gff"):
+        raise fetch.FetchError(f"{acc} has no annotation to find {gene!r} in")
+    feats = gn.features_from_gff(got["gff"])
+    cands, matched = gn.gene_candidates_any(feats, gene, tax["organism_name"])
+    if not cands:
+        raise fetch.FetchError(f"{gene!r} is not in the {tax['organism_name']} "
+                               "annotation")
+    if gn.is_ambiguous(cands):
+        raise AmbiguousGene(tax["organism_name"], gene, cands)
+    chosen = cands[0]
+    f = chosen["features"][0]
+    seq = gn.extract(got["fasta"], f)
+    say(f"  insert: {chosen['key']} from {acc}, {len(seq)} bp")
+    return {"name": chosen["key"], "seq": seq, "source": f"{acc} {chosen['key']}",
+            "product": chosen["product"]}
+
+
+class AmbiguousGene(Exception):
+    def __init__(self, organism, query, candidates):
+        super().__init__(f"{query!r} matches several genes")
+        self.organism, self.query, self.candidates = organism, query, candidates
+
+
+def _read_insert(req, cache, say) -> dict:
+    from . import plasmid as pm
+    if req.insert_text and req.insert_text.strip():
+        p = pm.read_plasmid(req.insert_text)
+        if req.insert_feature:
+            f = pm.find_feature(p, req.insert_feature)
+            if not f:
+                raise fetch.FetchError(
+                    f"no feature called {req.insert_feature!r} in the insert "
+                    "file; it has: "
+                    + ", ".join(sorted({x['label'] for x in p['features']})[:12]))
+            seq = p["seq"][f["start"] - 1:f["end"]]
+            if f["strand"] == "-":
+                seq = fetch.revcomp(seq)
+            say(f"  insert: {f['label']} from the file, {len(seq)} bp")
+            return {"name": f["label"], "seq": seq, "source": p["name"]}
+        say(f"  insert: {p['name']}, {len(p['seq'])} bp")
+        return {"name": p["name"], "seq": p["seq"], "source": p["name"]}
+    if req.target and req.gene:
+        return insert_from_gene(req.target, req.gene, cache, say)
+    raise fetch.FetchError("give the fragment to clone: paste or upload it, "
+                           "or name an organism and a gene")
+
+
+def run_clone(req, progress=None) -> dict:
+    from . import cloning as cl
+    from . import plasmid as pm
+    say = progress or (lambda *_: None)
+    t0 = time.time()
+    run_dir = Path(req.workdir) / time.strftime("%Y%m%d-%H%M%S")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    out = {"ok": False, "kind": "clone", "run_dir": str(run_dir),
+           "method": req.clone_method, "notes": []}
+    try:
+        ins = _read_insert(req, Path(req.cache), say)
+    except AmbiguousGene as e:
+        return {**out, "needs_choice": True, "reason": str(e),
+                "organism": e.organism, "query": e.query,
+                "candidates": [{"key": c["key"], "name": c["name"],
+                                "product": c["product"], "copies": c["copies"],
+                                "length": c["length"], "score": c["score"]}
+                               for c in e.candidates]}
+    except (fetch.FetchError, ValueError) as e:
+        return {**out, "reason": str(e)}
+    if not req.vector_text or not req.vector_text.strip():
+        return {**out, "insert": {k: ins[k] for k in ("name", "source")},
+                "reason": "upload or paste the destination vector "
+                          "(GenBank keeps its feature names)"}
+    try:
+        vec = pm.annotate(pm.read_plasmid(req.vector_text), Path(req.cache))
+    except ValueError as e:
+        return {**out, "reason": f"the vector file could not be read: {e}"}
+    say(f"vector {vec['name']}: {len(vec['seq'])} bp, "
+        f"{len(vec['features'])} features")
+    tag = req.tag if req.tag_position in ("n", "c") else None
+    drop_stop = req.tag_position == "c"
+    method = (req.clone_method or "auto").lower()
+    insert = ins["seq"].upper()
+    designs, tried = [], []
+    order = ([method] if method in ("restriction", "gibson", "goldengate")
+             else ["restriction", "gibson"])
+    for m in order:
+        say(f"  trying {m}")
+        if m == "restriction":
+            got = cl.restriction_designs(insert, vec, req.enzymes or None, tag,
+                                         drop_stop, req.max_sets, say)
+        elif m == "gibson":
+            got = cl.gibson_designs(insert, vec, req.enzymes or None, tag,
+                                    drop_stop, req.max_sets, say)
+        else:
+            enz = (req.enzymes or ["BsaI"])[0]
+            got = cl.goldengate_designs(insert, vec, enz, None, tag, drop_stop,
+                                        req.max_sets, say)
+        tried.append(m)
+        designs += got
+        if got and method != "auto":
+            break
+        if got and m == "restriction" and got[0].score >= 95:
+            break
+    if not designs:
+        return {**out, "insert": {k: ins[k] for k in ("name", "source")},
+                "reason": "no design was possible: no enzyme cuts the vector "
+                          "once without cutting the insert, and the vector "
+                          "could not be opened for Gibson. Name the enzymes "
+                          "to use, or try another vector."}
+    designs.sort(key=lambda d: -d.score)
+    out.update({
+        "ok": True, "insert": {**{k: ins[k] for k in ("name", "source")},
+                               "length": len(insert)},
+        "vector": {"name": vec["name"], "length": len(vec["seq"]),
+                   "features": vec["features"], "markers": vec["markers"]},
+        "tag": tag, "tag_position": req.tag_position,
+        "methods_tried": tried,
+        "designs": [d.as_dict() for d in designs[:max(3, req.max_sets)]],
+        "organism": f"{ins['name']} into {vec['name']}",
+        "seconds": round(time.time() - t0)})
+    say(f"done in {out['seconds']}s")
+    try:
+        (run_dir / "result.json").write_text(json.dumps(out, default=str))
     except Exception:                                         # noqa: BLE001
         pass
     return out

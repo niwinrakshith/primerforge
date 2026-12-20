@@ -124,6 +124,30 @@ def _description(text: str, organism: str | None) -> str | None:
     return best
 
 
+CLONE_WORDS = re.compile(
+    r"\b(clone|cloning|cloned|subclone|sub-clone|express(?:ion)? construct|"
+    r"gibson|nebuilder|in-?fusion|golden ?gate|moclo|restriction clon\w*|"
+    r"ligat\w+|assembl\w+ into)\b", re.I)
+CLONE_INTO = re.compile(r"\b(?:into|in to|in)\s+(?:the\s+)?"
+                        r"(p[A-Za-z0-9().+-]{2,}|[A-Za-z0-9().+-]*vector)", re.I)
+METHOD_WORDS = (("gibson", r"gibson|nebuilder|in-?fusion|hifi assembl"),
+                ("goldengate", r"golden ?gate|moclo|bsai|bsmbi|bbsi|type ?iis"),
+                ("restriction", r"restriction|digest|sticky end|ligat"))
+# a tag only counts when the request says "tag" or names an end: in
+# "clone GFP into pUC19" GFP is the insert, not a tag
+TAG_NAME = (r"(his6?|6x ?his|hexahistidine|polyhistidine|gst|mbp|flag|"
+            r"strep|myc|sumo|trx|gfp|halo|v5|ha)")
+TAG_RE = re.compile(
+    r"\b(?:(n|c)[- ]?term(?:inal|inus)?\s+(?:\w+\s+){0,2}?)?" + TAG_NAME +
+    r"(?:[- ]?tag)?\b(?:\s*(?:tag\s*)?(?:at|on)\s+the\s+(n|c)[- ]?term\w*)?",
+    re.I)
+TAG_CONFIRM = re.compile(r"tag|term(?:inal|inus)?|fusion|fuse", re.I)
+ENZYME_RE = re.compile(
+    r"\b(EcoR[IV]|BamHI|Hind ?III|XhoI|SalI|XbaI|SpeI|NheI|BglII|NcoI|NdeI|"
+    r"MluI|AvrII|BspEI|AgeI|BsrGI|ClaI|AflII|EagI|NotI|AscI|PacI|FseI|SbfI|"
+    r"PmeI|SwaI|KpnI|SacI|PstI|SphI|ApaI|SmaI|PvuII|StuI|HpaI|DraI|BsaI|"
+    r"BsmBI|BbsI|SapI|BspQI|AarI)\b", re.I)
+
 RT_WORDS = re.compile(r"\b(rt-?qpcr|rt-?pcr|reverse transcription|reverse "
                       r"transcriptase|mrna|cdna|transcript|expression|"
                       r"gene expression|transcriptional)\b", re.I)
@@ -174,7 +198,7 @@ def _rt_prepass(p: "Parsed", text: str) -> None:
     """Decide early whether this is an mRNA (RT-qPCR) request, and if so
     read the organism and the gene symbol, before the generic heuristics
     mistake the organism's common name for a species."""
-    if p.sequence or p.kind == "amr" or PLASMID_WORDS.search(text):
+    if p.sequence or p.kind == "amr" or p.clone or PLASMID_WORDS.search(text):
         return
     rt_word = RT_WORDS.search(text)
     om = RT_ORGANISMS.search(text)
@@ -228,6 +252,12 @@ class Parsed:
     uncertain: list = field(default_factory=list)
     plasmid_job: str | None = None
     insert_len: int | None = None
+    clone: bool = False
+    clone_method: str | None = None
+    vector_name: str | None = None
+    tag: str | None = None
+    tag_position: str | None = None
+    enzymes: list = field(default_factory=list)
     rt: bool = False
     variant: str | None = None
 
@@ -244,6 +274,20 @@ class Parsed:
             bits.append("**qPCR with probe**" if self.mode == "qpcr" else
                         "**qPCR, SYBR Green**" if self.mode == "sybr"
                         else "**conventional PCR**")
+            return "; ".join(bits)
+        if self.clone:
+            bits = [f"clone **{self.gene or 'the pasted fragment'}**"]
+            if self.vector_name:
+                bits.append(f"into **{self.vector_name}**")
+            bits.append({"gibson": "**Gibson assembly**",
+                         "goldengate": "**Golden Gate**",
+                         "restriction": "**restriction cloning**"}.get(
+                             self.clone_method, "best method for the vector"))
+            if self.tag:
+                bits.append(f"**{(self.tag_position or 'n').upper()}-terminal "
+                            f"{self.tag}** fusion")
+            if self.enzymes:
+                bits.append("with " + ", ".join(self.enzymes))
             return "; ".join(bits)
         if self.rt:
             label = {"qpcr": "RT-qPCR with probe", "sybr": "RT-qPCR, SYBR Green"}.get(
@@ -319,6 +363,40 @@ def parse(text: str) -> Parsed:
         p.mode = "qpcr"
     else:
         p.uncertain.append("assay type not stated — assuming qPCR with probe")
+
+    # ---- cloning: the destination vector, the method, the tag
+    if CLONE_WORDS.search(t):
+        p.clone = True
+        for name, pat in METHOD_WORDS:
+            if re.search(pat, t, re.I):
+                p.clone_method = name
+                break
+        vm = CLONE_INTO.search(t)
+        if vm:
+            p.vector_name = vm.group(1)
+        for tm_ in TAG_RE.finditer(t):
+            near = t[max(0, tm_.start() - 24):tm_.end() + 24]
+            if not TAG_CONFIRM.search(near):
+                continue
+            p.tag = tm_.group(2)
+            pos = tm_.group(1) or tm_.group(3)
+            if not pos:
+                tail = t[tm_.end():tm_.end() + 30].lower()
+                head = t[max(0, tm_.start() - 24):tm_.start()].lower()
+                pos = ("c" if re.search(r"\bc[- ]?term", head + " " + tail)
+                       else "n" if re.search(r"\bn[- ]?term", head + " " + tail)
+                       else None)
+            p.tag_position = (pos or "n").lower()
+            break
+        p.enzymes = []
+        for em in ENZYME_RE.finditer(t):
+            name = em.group(1)
+            if name.lower() not in [x.lower() for x in p.enzymes]:
+                p.enzymes.append(name)
+        if p.enzymes and not p.clone_method:
+            from . import enzymes as _ez
+            e0 = _ez.get(p.enzymes[0])
+            p.clone_method = "goldengate" if (e0 and e0.type_iis) else "restriction"
 
     # ---- RT-qPCR: an organism's gene, designed on its mRNA
     _rt_prepass(p, t)
@@ -505,6 +583,14 @@ def parse(text: str) -> Parsed:
             if name not in p.extra_nontargets:
                 p.extra_nontargets.append(name)
 
+    if p.clone:
+        # "clone my gene into pET-28a": those are not gene names
+        junk = ("into", "my", "the", "vector", "insert", "gene", "fragment",
+                "it", "this", "that", "construct", "plasmid")
+        p.genes = [g for g in p.genes if g.lower() not in junk
+                   and (not p.vector_name or g.lower() != p.vector_name.lower())]
+        p.gene = p.genes[0] if p.genes else None
+
     if p.rt and not p.gene:
         p.rt = False
         p.uncertain.append("name the gene for an RT-qPCR assay "
@@ -512,7 +598,7 @@ def parse(text: str) -> Parsed:
 
     # ---- plasmids: the sequence comes from a file; read the job here
     pm = PLASMID_WORDS.search(t)
-    if pm and not p.panels and p.kind != "amr":
+    if pm and not p.panels and p.kind != "amr" and not p.clone:
         p.kind = "plasmid"
         named = PLASMID_WORDS.search(t)
         vec = next((m.group(2) for m in PLASMID_WORDS.finditer(t) if m.group(2)), None)
@@ -556,7 +642,14 @@ def to_request(p: Parsed, **overrides):
         kw["n_genomes"] = max(3, min(50, p.n_target_genomes))
     if p.n_nontarget_species is not None:
         kw["n_nontarget_species"] = p.n_nontarget_species
-    if p.rt:
+    if p.clone:
+        kw["clone"] = True
+        kw["clone_method"] = p.clone_method or "auto"
+        kw["tag"] = p.tag
+        kw["tag_position"] = p.tag_position or ("n" if p.tag else "none")
+        kw["enzymes"] = list(p.enzymes)
+        kw["rt"] = False
+    if p.rt and not p.clone:
         kw["rt"] = True
         kw["variant"] = p.variant
     if p.kind == "plasmid":

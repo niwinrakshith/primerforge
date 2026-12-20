@@ -8,6 +8,9 @@ Examples
   python run.py --target SARS-CoV-2 --gene N
   python run.py --target "Candida auris"            (no gene: finds a region)
   python run.py --target human --gene GAPDH --rt --mode sybr
+  python run.py --clone --insert gene.fa --vector pET-28a.gb --tag His
+  python run.py --clone --target "Klebsiella pneumoniae" --gene rcsA \
+                --vector pET-28a.gb --method gibson --tag-position c
   python run.py --plasmid construct.gb --job insert --feature GFP
   python run.py --plasmid pET-28a.gb --job insert --insert-len 1200
   python run.py --plasmid pET-28a.gb --job feature --feature KanR --mode qpcr
@@ -46,6 +49,21 @@ def main(argv=None) -> int:
                          "miss strains (auto), never, or always try")
     ap.add_argument("--gene-choice",
                     help="when --gene matches several genes, which one")
+    ap.add_argument("--clone", action="store_true",
+                    help="cloning primers: tails that add sites, homology "
+                         "arms or fusion sites")
+    ap.add_argument("--insert", type=Path,
+                    help="the fragment to clone (GenBank or FASTA)")
+    ap.add_argument("--insert-feature", help="which feature of --insert to use")
+    ap.add_argument("--vector", type=Path,
+                    help="destination vector (GenBank keeps feature names)")
+    ap.add_argument("--method", default="auto",
+                    choices=["auto", "restriction", "gibson", "goldengate"],
+                    help="how the pieces are joined")
+    ap.add_argument("--tag", help="vector tag to fuse to (His, GST ...)")
+    ap.add_argument("--tag-position", default="none", choices=["none", "n", "c"],
+                    help="which end of the insert the tag is on")
+    ap.add_argument("--enzymes", help="enzymes to use, comma separated")
     ap.add_argument("--rt", action="store_true",
                     help="RT-qPCR: design on the gene's mRNA (exon junctions)")
     ap.add_argument("--variant", help="RT-qPCR: one transcript variant (NM_...)")
@@ -85,14 +103,27 @@ def main(argv=None) -> int:
                   extra_nontargets=list(a.also_exclude),
                   max_sets=a.sets, cache=Path(a.cache),
                   rt=a.rt, variant=a.variant)
-    if a.plasmid:
+    if a.clone:
+        req.clone = True
+        req.clone_method = a.method
+        req.insert_text = a.insert.read_text() if a.insert else None
+        req.insert_feature = a.insert_feature
+        req.vector_text = a.vector.read_text() if a.vector else None
+        req.tag = a.tag
+        req.tag_position = a.tag_position if a.tag_position != "none" else (
+            "n" if a.tag else "none")
+        req.enzymes = [x.strip() for x in (a.enzymes or "").split(",")
+                       if x.strip()]
+        req.target = req.target or (a.insert.stem if a.insert else "insert")
+    elif a.plasmid:
         req.plasmid_text = a.plasmid.read_text()
         req.plasmid_job = a.job
         req.plasmid_feature = a.feature
         req.insert_len = a.insert_len
         req.target = req.target or a.plasmid.stem
     elif not a.target:
-        print("Error: --target (or --plasmid) is required", file=sys.stderr)
+        print("Error: --target is required (or --plasmid, or --clone)",
+              file=sys.stderr)
         return 2
     try:
         out = run(req)
@@ -105,6 +136,30 @@ def main(argv=None) -> int:
         for c in out.get("candidates", []):
             print(f"  {c['key']!r:32} {c['product']}  ({c['length']} bp)")
         return 3
+    if out.get("kind") == "clone":
+        from primerforge.report import clone_csv, clone_html
+        if not out.get("ok"):
+            print(f"\n{out.get('reason')}")
+            if out.get("candidates"):
+                print("Genes found: "
+                      + ", ".join(c["key"] for c in out["candidates"]))
+            return 1
+        outdir = Path(a.out)
+        outdir.mkdir(parents=True, exist_ok=True)
+        import re as _re
+        safe = _re.sub(r"[^A-Za-z0-9._-]+", "_", out["organism"]).strip("_")
+        for i, d in enumerate(out["designs"], 1):
+            enz = ("+".join(d["enzymes"]) + " ") if d["enzymes"] else ""
+            fr = d.get("frame") or {}
+            frame = ("" if not fr.get("checked") else
+                     "  in frame" if fr["in_frame"] else "  NOT in frame")
+            print(f"{i}. {d['method']} {enz}score {d['score']}{frame}")
+            print(f"   F {d['forward']['seq']}")
+            print(f"   R {d['reverse']['seq']}")
+        rpt = clone_html(out, outdir / f"{safe}_clone.html")
+        csvp = clone_csv(out, outdir / f"{safe}_clone.csv")
+        print(f"\nHTML report: {rpt}\nCSV (for ordering): {csvp}")
+        return 0
     if out.get("kind") == "rt":
         from primerforge.report import rt_csv, rt_html
         if not out.get("ok"):

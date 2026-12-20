@@ -28,6 +28,8 @@ EXAMPLES = [
      "conventional PCR for the urease gene of H. pylori"),
     ("RT-qPCR (mRNA)",
      "RT-qPCR for human GAPDH"),
+    ("Cloning",
+     "clone my gene into pET-28a with an N-terminal His tag"),
     ("No gene \u2014 find one",
      "qPCR for Candida auris"),
 ]
@@ -163,6 +165,70 @@ with st.expander("Settings"):
                               "at most 3 per primer (8-fold) and 1 in the probe.")
 
 plasmid_text, pjob, pfeat, ins_len = None, "auto", None, None
+insert_text, vector_text, clone_method = None, None, "auto"
+tag_name, tag_pos, clone_enzymes = None, "none", []
+if p.clone:
+    st.markdown("**The fragment to clone** — paste or upload it, or name an "
+                "organism and gene above and leave this empty.")
+    ci1, ci2 = st.columns(2)
+    up_i = ci1.file_uploader("Insert file (GenBank or FASTA)",
+                             type=["gb", "gbk", "genbank", "fa", "fasta",
+                                   "fna", "txt", "seq"], key="ins_up")
+    pasted_i = ci2.text_area("…or paste the insert", height=90, key="ins_paste")
+    insert_text = (up_i.getvalue().decode("utf-8", "replace") if up_i
+                   else (pasted_i if pasted_i.strip() else None))
+    ifeat = None
+    if insert_text:
+        try:
+            from primerforge import plasmid as _pm
+            _ip = _pm.read_plasmid(insert_text)
+            labels = sorted({f["label"] for f in _ip["features"]})
+            ci1.caption(f"{_ip['name']} · {len(_ip['seq'])} bp"
+                        + (f" · {len(labels)} features" if labels else ""))
+            if labels:
+                ifeat = ci1.selectbox("Which feature is the insert?",
+                                      ["(the whole sequence)"] + labels)
+                ifeat = None if ifeat.startswith("(") else ifeat
+        except ValueError as e:
+            st.error(str(e))
+            insert_text = None
+    st.markdown("**The destination vector**")
+    cv1, cv2 = st.columns(2)
+    up_v = cv1.file_uploader("Vector file (GenBank keeps the feature names)",
+                             type=["gb", "gbk", "genbank", "fa", "fasta",
+                                   "fna", "txt", "seq"], key="vec_up")
+    pasted_v = cv2.text_area("…or paste the vector", height=90, key="vec_paste")
+    vector_text = (up_v.getvalue().decode("utf-8", "replace") if up_v
+                   else (pasted_v if pasted_v.strip() else None))
+    if vector_text:
+        try:
+            from primerforge import plasmid as _pm2
+            _vp = _pm2.read_plasmid(vector_text)
+            cv1.caption(f"{_vp['name']} · {len(_vp['seq'])} bp · "
+                        f"{'circular' if _vp['circular'] else 'linear'}")
+        except ValueError as e:
+            st.error(str(e))
+            vector_text = None
+    METHODS = {"auto": "Pick the best for this vector",
+               "restriction": "Restriction sites",
+               "gibson": "Gibson / NEBuilder / In-Fusion",
+               "goldengate": "Golden Gate (BsaI, BsmBI…)"}
+    cm1, cm2, cm3 = st.columns(3)
+    clone_method = cm1.selectbox("Method", list(METHODS),
+                                 index=list(METHODS).index(p.clone_method or "auto"),
+                                 format_func=METHODS.get)
+    POS = {"none": "No tag", "n": "N-terminal", "c": "C-terminal"}
+    tag_pos = cm2.selectbox("Fuse to a vector tag", list(POS),
+                            index=list(POS).index(p.tag_position or "none"),
+                            format_func=POS.get,
+                            help="The construct is translated to check the "
+                                 "fusion is in frame.")
+    tag_name = cm3.text_input("Tag name in the vector", value=p.tag or "His") \
+        if tag_pos != "none" else None
+    clone_enzymes = [x.strip() for x in
+                     st.text_input("Enzymes to use (optional, comma separated)",
+                                   value=", ".join(p.enzymes)).split(",")
+                     if x.strip()]
 if p.kind == "plasmid":
     st.markdown("**Your plasmid**: GenBank (.gb) keeps the feature names; "
                 "FASTA works too. From SnapGene or Benchling: *Export \u2192 GenBank*.")
@@ -219,6 +285,9 @@ go = st.button("Design", type="primary", width="stretch")
 
 # ---------------------------------------------------------------- run
 if go:
+    if p.clone and not vector_text:
+        st.error("Upload or paste the destination vector first.")
+        st.stop()
     if p.kind == "plasmid" and not plasmid_text:
         st.error("Upload or paste the plasmid first.")
         st.stop()
@@ -252,6 +321,14 @@ if go:
         insert_len=ins_len,
         rt=p.rt,
         variant=p.variant,
+        clone=p.clone,
+        clone_method=clone_method,
+        insert_text=insert_text,
+        insert_feature=(ifeat if p.clone else None),
+        vector_text=vector_text,
+        tag=(tag_name if tag_pos != "none" else None),
+        tag_position=tag_pos,
+        enzymes=clone_enzymes,
     )
     if p.kind == "plasmid":
         req.host = host.strip() or "Escherichia coli"
@@ -523,6 +600,86 @@ def render_rt(out: dict) -> None:
                            "At transcript position": j["pos"],
                            "Intron (bp)": j["intron"]} for j in out["junctions"]],
                          hide_index=True, width="stretch")
+
+
+def render_clone(out: dict) -> None:
+    ins, vec = out["insert"], out["vector"]
+    st.subheader(f"{ins['name']} → {vec['name']}")
+    bits = [f"insert {ins['length']} bp from {ins['source']}",
+            f"vector {vec['length']} bp"]
+    if out.get("tag"):
+        bits.append(f"{out['tag_position'].upper()}-terminal {out['tag']} fusion")
+    bits.append("tried: " + ", ".join(out["methods_tried"]))
+    st.caption(" · ".join(bits))
+    for n_ in out.get("notes", []):
+        st.caption("• " + n_)
+    NAMES = {"restriction": "Restriction cloning", "gibson": "Gibson assembly",
+             "goldengate": "Golden Gate"}
+    for i, d in enumerate(out["designs"], 1):
+        with st.container(border=True):
+            head = f"**{i}. {NAMES.get(d['method'], d['method'])}**"
+            if d["enzymes"]:
+                head += " · " + " + ".join(d["enzymes"])
+            head += f" · score {d['score']} · product {d['product_len']} bp"
+            if d["construct_len"]:
+                head += f" · construct {d['construct_len']} bp"
+            st.markdown(head)
+            rows = []
+            for o in (d["forward"], d["reverse"]):
+                rows.append({
+                    "Primer": o["role"].title(),
+                    "Sequence (5'→3')": o["seq"],
+                    "Tail": o["tail"] or "—",
+                    "Anneals": o["anneal"],
+                    "Anneal Tm (°C)": o["tm_anneal"],
+                    "Length (nt)": o["len"]})
+            st.dataframe(rows, hide_index=True, width="stretch")
+            fr = d["frame"]
+            if fr.get("checked"):
+                ok = fr["in_frame"] and not fr["stop_before_insert_end"]
+                st.markdown(("✅ " if ok else "⚠️ ")
+                            + ("in frame with the vector's "
+                               f"{out.get('tag', 'tag')}" if fr["in_frame"]
+                               else "NOT in frame with the vector's tag"))
+                cols = st.columns(2)
+                cols[0].caption(f"N junction: …{fr['junction_n']}…")
+                if fr.get("c_tag"):
+                    cols[1].caption(
+                        f"C junction: …{fr['junction_c']}… · "
+                        f"{fr['c_tag']} "
+                        + ("in frame" if fr["c_tag_in_frame"] else "OUT of frame"))
+                if fr.get("protein"):
+                    with st.expander("Predicted protein"):
+                        st.code("\n".join(fr["protein"][k:k + 60]
+                                          for k in range(0, len(fr["protein"]), 60)))
+            for w in d["warnings"]:
+                st.caption("⚠️ " + w)
+            for n_ in d["notes"]:
+                st.caption("• " + n_)
+
+
+if out and out.get("kind") == "clone":
+    if out.get("needs_choice"):
+        st.warning(out["reason"])
+        st.caption("Genes found: "
+                   + ", ".join(c["key"] for c in out.get("candidates", [])))
+    elif not out.get("ok"):
+        st.warning(out.get("reason", "nothing designed"))
+    else:
+        render_clone(out)
+        from primerforge.report import clone_csv, clone_html
+        rd = Path(out["run_dir"])
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", out["organism"]).strip("_") or "clone"
+        hp = clone_html(out, rd / "report.html")
+        cp = clone_csv(out, rd / "primers.csv")
+        d1, d2 = st.columns(2)
+        d1.download_button("HTML report", hp.read_bytes(),
+                           file_name=f"{safe}_report.html", mime="text/html",
+                           width="stretch")
+        d2.download_button("CSV for ordering", cp.read_bytes(),
+                           file_name=f"{safe}_primers.csv", mime="text/csv",
+                           width="stretch")
+    st.stop()
 
 
 if out and out.get("kind") == "rt":

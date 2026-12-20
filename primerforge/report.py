@@ -467,3 +467,88 @@ def rt_csv(out: dict, path: Path) -> Path:
         w.writeheader()
         w.writerows(rows)
     return path
+
+
+# ==========================================================================
+# Cloning reports
+# ==========================================================================
+_CLONE_NAMES = {"restriction": "Restriction cloning",
+                "gibson": "Gibson assembly", "goldengate": "Golden Gate"}
+
+
+def clone_html(out: dict, path: Path) -> Path:
+    e = html.escape
+    p = []
+    A = p.append
+    ins, vec = out["insert"], out["vector"]
+    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      f"<title>PrimerForge cloning report</title><style>{CSS}</style></head><body>")
+    A(f"<h1>{e(ins['name'])} &rarr; {e(vec['name'])}</h1>")
+    meta = [f"insert {ins['length']} bp from {e(ins['source'])}",
+            f"vector {vec['length']} bp"]
+    if out.get("tag"):
+        meta.append(f"{out['tag_position'].upper()}-terminal "
+                    f"{e(out['tag'])} fusion")
+    A(f"<p class=meta>{' &middot; '.join(meta)}</p>")
+    for n in out.get("notes", []):
+        A(f"<div class=adj>{e(n)}</div>")
+    for i, d in enumerate(out["designs"], 1):
+        title = _CLONE_NAMES.get(d["method"], d["method"])
+        if d["enzymes"]:
+            title += " &middot; " + " + ".join(e(x) for x in d["enzymes"])
+        A(f"<h2>{i}. {title} &middot; score {d['score']}</h2>")
+        A(f"<p class=meta>PCR product {d['product_len']} bp"
+          + (f" &middot; construct {d['construct_len']} bp"
+             if d["construct_len"] else "") + "</p>")
+        A("<table><tr><th>Primer</th><th>Sequence (5'&rarr;3')</th>"
+          "<th>Tail</th><th>Anneals to</th><th>Anneal Tm</th><th>nt</th></tr>")
+        for o in (d["forward"], d["reverse"]):
+            A(f"<tr><td>{o['role'].title()}</td>"
+              f"<td class=seq>{e(o['seq'])}</td>"
+              f"<td class=seq>{e(o['tail']) or '&mdash;'}</td>"
+              f"<td class=seq>{e(o['anneal'])}</td>"
+              f"<td>{o['tm_anneal']} &deg;C</td><td>{o['len']}</td></tr>")
+        A("</table>")
+        fr = d.get("frame") or {}
+        if fr.get("checked"):
+            ok = fr["in_frame"] and not fr["stop_before_insert_end"]
+            A(f"<p><strong>{'In frame' if ok else 'NOT in frame'}</strong> "
+              f"with the vector's {e(str(out.get('tag') or 'tag'))} &middot; "
+              f"N junction &hellip;{e(fr['junction_n'])}&hellip;")
+            if fr.get("c_tag"):
+                A(f" &middot; {e(fr['c_tag'])} "
+                  + ("in frame" if fr["c_tag_in_frame"] else "out of frame"))
+            A("</p>")
+            if fr.get("protein"):
+                A(f"<p class=meta>predicted protein, {len(fr['protein'])} aa"
+                  f"</p><p class=seq>{e(fr['protein'])}</p>")
+        for w in d["warnings"]:
+            A(f"<div class=adj>{e(w)}</div>")
+        for n in d["notes"]:
+            A(f"<p class=meta>{e(n)}</p>")
+    A("<p class=meta>Predicted from the sequences given; check the construct "
+      "by sequencing.</p></body></html>")
+    path.write_text("".join(p))
+    return path
+
+
+def clone_csv(out: dict, path: Path) -> Path:
+    rows = []
+    for i, d in enumerate(out["designs"], 1):
+        for o in (d["forward"], d["reverse"]):
+            rows.append({
+                "design": i, "method": d["method"],
+                "enzymes": "+".join(d["enzymes"]),
+                "primer": o["role"], "sequence": o["seq"],
+                "length_nt": o["len"], "tail": o["tail"],
+                "anneal": o["anneal"], "anneal_tm_C": o["tm_anneal"],
+                "product_bp": d["product_len"],
+                "construct_bp": d["construct_len"],
+                "in_frame": (d.get("frame") or {}).get("in_frame", ""),
+                "warnings": "; ".join(d["warnings"])})
+    with open(path, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]) if rows else ["design"])
+        w.writeheader()
+        w.writerows(rows)
+    return path

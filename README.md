@@ -41,6 +41,8 @@ Then type what you want, for example:
 - `qpcr primers for Enterobacteriaceae panel - blandm, blakpc, oxa-48like, ctx-m`
 - `RT-qPCR for human GAPDH` — mRNA, across an exon junction
 - `qPCR for mouse Il6 mRNA, SYBR green`
+- `clone my gene into pET-28a with an N-terminal His tag` — then upload both files
+- `Gibson cloning of GFP into pUC19`
 - `colony PCR to check my insert in pET-28a` — then upload the plasmid file
 - `qPCR for KanR in my plasmid`
 
@@ -67,6 +69,7 @@ python run.py --target "Candida auris"                      # no gene
 | `--degenerate` | `auto` | IUPAC bases: `auto` (only when plain primers miss strains), `never`, `always` |
 | `--gene-choice` | — | which gene, when `--gene` matches several |
 | `--mode` | `qpcr` | `qpcr`, `sybr` (no probe) or `conventional` |
+| `--clone` | off | cloning primers; with `--insert`, `--vector`, `--method`, `--tag`, `--tag-position`, `--enzymes` |
 | `--rt` | off | RT-qPCR: design on the gene's mRNA (exon junctions) |
 | `--variant` | — | one transcript variant (NM_...) |
 | `--plasmid FILE` | — | plasmid GenBank/FASTA; with `--job`, `--feature`, `--insert-len` |
@@ -164,6 +167,37 @@ zebrafish, CHO ...).
 **SYBR Green** is a third assay type alongside qPCR-with-probe and
 conventional PCR: qPCR-sized products, no probe.
 
+## Cloning
+
+Upload the fragment and the destination vector (GenBank keeps the feature
+names) or name an organism and gene and let it fetch the fragment. Three
+ways to join them:
+
+- **Restriction cloning.** Enzymes are chosen that cut the vector once and
+  the insert not at all. The tail carries the site plus the extra bases the
+  enzyme needs to cut near the end of a PCR product — 6 bp as a rule, 8 for
+  NotI, XbaI and SpeI, following NEB's "cleavage close to the end of DNA
+  fragments".
+- **Gibson / NEBuilder / In-Fusion.** The tail is the vector's own end,
+  18–40 nt, grown until it reaches 48 °C. A frame fix extends the arm with
+  the vector's own next bases, so no foreign codon appears at the junction.
+- **Golden Gate.** A type IIS site (BsaI, BsmBI, BbsI, SapI) plus a 4 nt
+  fusion site, so the enzyme cuts its own site away. The vector's own
+  overhangs are read from its two sites; if those sites face the wrong way
+  — the digest would take the origin with them — it says so instead of
+  designing.
+
+Every design is finished by **building the plasmid it would produce and
+reading it back**: the ends are checked base by base, and when the insert is
+fused to a tag the construct is translated. The report gives the predicted
+protein, the junction peptide, and whether the fusion is in frame at both
+ends.
+
+Vectors numbered against their own promoter (pET-28a among them) are turned
+round first, so the insert does not go in backwards. Only the annealing part
+of each primer is used for its Tm, because the tail does not bind in the
+first cycle.
+
 ## Plasmids
 
 Upload or paste the plasmid (GenBank keeps feature names; FASTA works too;
@@ -255,6 +289,8 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
   downloaded, so specificity against them is not checked in silico.
 - When NCBI holds few genomes of an organism, the coverage figure rests on
   few strains; the report warns when fewer than 10 were available.
+- Cloning checks the construct's sequence and reading frame, not whether the
+  protein folds or the host tolerates it.
 - Specificity aiming needs the relatives' genomes to contain the gene. If a
   relative is absent from NCBI, it is not checked.
 - A marker shared across a species complex (IS6110 across the TB complex,
@@ -284,6 +320,8 @@ primerforge/degenerate.py  IUPAC degenerate oligos
 primerforge/specific.py    aim primers at where relatives differ
 primerforge/plasmid.py     plasmid files, circular coordinates, insert checks
 primerforge/rna.py         transcripts, exon maps, junction-spanning primers
+primerforge/enzymes.py     restriction enzymes, cut geometry, clamp sizes
+primerforge/cloning.py     cloning tails, construct simulation, frame checks
 primerforge/conserved.py   automatic region search
 primerforge/design.py      Primer3 wrapper, probe post-checks
 primerforge/ispcr.py       BLAST in-silico PCR, scoring
@@ -338,6 +376,17 @@ reports/                   HTML and CSV output
 | mouse Actb | spans exon 4–5, no genomic product | PrimerBank 6671509a1: different exons, gDNA 241 bp, also amplifies one paralog |
 | yeast ACT1 | spans the exon 1–2 junction (9 nt first exon) | — |
 | *Candida albicans* ACT1 | spans exon 1–2, no genomic product | — |
+
+### Day 6 (cloning)
+
+| Case | Result |
+|---|---|
+| GFP into pET-28a, N-terminal His | in frame; protein starts `MGSSHHHHHHSSGLVPRGSHMASMTGGQQMGRGS` then `EF` from the EcoRI site, then the insert — pET-28a's real leader |
+| GFP into pET-28a, C-terminal His | stop codons removed; protein ends `…DELYKS` + `LE` (XhoI) + `HHHHHH*` |
+| Gibson into pET-28a (NdeI + XhoI) | arms are the vector's own ends; junction reads `…LVPRGSH` + `MVSS…`, the canonical NdeI fusion |
+| Golden Gate into a BsaI destination vector | AATG/GCTT overhangs read from the vector; no BsaI site left in the construct; the insert's own ATG not repeated |
+| A vector whose BsaI sites face outwards | refused: the digest would remove the origin |
+| An insert containing a BsaI site | flagged: domesticate it or use another enzyme |
 
 The 16S case is the control. If a 16S assay came back "clean", the specificity
 check would be broken.
