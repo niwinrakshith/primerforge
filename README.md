@@ -41,6 +41,8 @@ Then type what you want, for example:
 - `qpcr primers for Enterobacteriaceae panel - blandm, blakpc, oxa-48like, ctx-m`
 - `RT-qPCR for human GAPDH` — mRNA, across an exon junction
 - `qPCR for mouse Il6 mRNA, SYBR green`
+- `sequencing primers to cover my whole plasmid` — then upload it
+- `primer walk over the insert, 700 bp reads`
 - `clone my gene into pET-28a with an N-terminal His tag` — then upload both files
 - `Gibson cloning of GFP into pUC19`
 - `colony PCR to check my insert in pET-28a` — then upload the plasmid file
@@ -69,6 +71,7 @@ python run.py --target "Candida auris"                      # no gene
 | `--degenerate` | `auto` | IUPAC bases: `auto` (only when plain primers miss strains), `never`, `always` |
 | `--gene-choice` | — | which gene, when `--gene` matches several |
 | `--mode` | `qpcr` | `qpcr`, `sybr` (no probe) or `conventional` |
+| `--walk FILE` | — | sequencing walk over this sequence; with `--region`, `--read-len`, `--one-strand`, `--no-standard-primers` |
 | `--clone` | off | cloning primers; with `--insert`, `--vector`, `--method`, `--tag`, `--tag-position`, `--enzymes` |
 | `--rt` | off | RT-qPCR: design on the gene's mRNA (exon junctions) |
 | `--variant` | — | one transcript variant (NM_...) |
@@ -166,6 +169,36 @@ zebrafish, CHO ...).
 
 **SYBR Green** is a third assay type alongside qPCR-with-probe and
 conventional PCR: qPCR-sized products, no probe.
+
+## Sequencing walks
+
+Upload a plasmid or an insert and get a set of primers whose Sanger reads
+cover it end to end, with a map of what each read reaches.
+
+The read model follows what sequencing cores publish: the first **50 bases**
+after a primer are not reliable, so a primer is placed at least that far
+before the sequence you need (MGH: "at least 50-60 bases upstream of your
+sequence of interest"); peaks stay sharp for about **500 bases** and are
+readable out to about **750** (Oregon State CQLS), so 500 good bases is the
+default read and you can raise it; consecutive reads overlap by 60 bases.
+
+Primers are 18-24 nt, Tm 55-60 °C, GC 40-60%, preferring a G or C at the 3'
+end (GENEWIZ, Karolinska, MGH). Each one is checked to bind **once** in the
+whole template, on either strand, because a sequencing primer with a second
+site gives a mixed trace. A read is cut short where a run of 8 or more of
+the same base sits in its path, since the polymerase slips there and the
+trace after it cannot be called (Yale), and the next primer is placed past
+the run.
+
+**Standard primers already on the vector** (M13, T7, SP6, BGH, CMV, pGEX,
+pBAD) are found in the sequence and used first — they cost nothing and most
+labs have them. The map draws them dashed and the table says "already
+standard" instead of "order".
+
+Both strands are covered by default, which is what most labs accept as a
+verified sequence. Anything that cannot be covered is said plainly: on a
+linear template the first ~70 bases cannot be read with a forward primer at
+all, because the primer would have to sit before the sequence begins.
 
 ## Cloning
 
@@ -289,6 +322,9 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
   downloaded, so specificity against them is not checked in silico.
 - When NCBI holds few genomes of an organism, the coverage figure rests on
   few strains; the report warns when fewer than 10 were available.
+- A sequencing walk assumes a good template and a good reaction: real reads
+  are shorter from GC-rich or supercoiled DNA, so check the traces you get
+  back against the map.
 - Cloning checks the construct's sequence and reading frame, not whether the
   protein folds or the host tolerates it.
 - Specificity aiming needs the relatives' genomes to contain the gene. If a
@@ -322,6 +358,7 @@ primerforge/plasmid.py     plasmid files, circular coordinates, insert checks
 primerforge/rna.py         transcripts, exon maps, junction-spanning primers
 primerforge/enzymes.py     restriction enzymes, cut geometry, clamp sizes
 primerforge/cloning.py     cloning tails, construct simulation, frame checks
+primerforge/sequencing.py  Sanger read model, primer walks, coverage
 primerforge/conserved.py   automatic region search
 primerforge/design.py      Primer3 wrapper, probe post-checks
 primerforge/ispcr.py       BLAST in-silico PCR, scoring
@@ -387,6 +424,15 @@ reports/                   HTML and CSV output
 | Golden Gate into a BsaI destination vector | AATG/GCTT overhangs read from the vector; no BsaI site left in the construct; the insert's own ATG not repeated |
 | A vector whose BsaI sites face outwards | refused: the digest would remove the origin |
 | An insert containing a BsaI site | flagged: domesticate it or use another enzyme |
+
+### Day 7 (sequencing walks)
+
+| Case | Result |
+|---|---|
+| pET-28a, whole 5369 bp plasmid, both strands | 100% covered, 29 primers, reads wrap the origin; T7 promoter, T7 terminator and a pGEX site on the vector reused |
+| The 726 bp GFP insert in a construct, plus 60 bp either side | 100% covered by 4 primers, 3 to order — the T7 promoter primer does the rest |
+| A 2.5 kb linear template, forward strand only | 96% covered; the first 90 bases are reported as unreachable from that strand, with the reason |
+| A 1 kb AT-only island | reported as a hole rather than filled with primers that would not work |
 
 The 16S case is the control. If a 16S assay came back "clean", the specificity
 check would be broken.

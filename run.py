@@ -8,6 +8,8 @@ Examples
   python run.py --target SARS-CoV-2 --gene N
   python run.py --target "Candida auris"            (no gene: finds a region)
   python run.py --target human --gene GAPDH --rt --mode sybr
+  python run.py --walk construct.gb
+  python run.py --walk construct.gb --region insert --read-len 600
   python run.py --clone --insert gene.fa --vector pET-28a.gb --tag His
   python run.py --clone --target "Klebsiella pneumoniae" --gene rcsA \
                 --vector pET-28a.gb --method gibson --tag-position c
@@ -49,6 +51,16 @@ def main(argv=None) -> int:
                          "miss strains (auto), never, or always try")
     ap.add_argument("--gene-choice",
                     help="when --gene matches several genes, which one")
+    ap.add_argument("--walk", type=Path,
+                    help="sequencing primer walk over this sequence "
+                         "(GenBank or FASTA)")
+    ap.add_argument("--region", help="a feature name, or start-end, to cover")
+    ap.add_argument("--read-len", type=int, default=500,
+                    help="good bases per Sanger read (default 500)")
+    ap.add_argument("--one-strand", action="store_true",
+                    help="cover the forward strand only")
+    ap.add_argument("--no-standard-primers", action="store_true",
+                    help="do not reuse M13/T7 and other sites on the vector")
     ap.add_argument("--clone", action="store_true",
                     help="cloning primers: tails that add sites, homology "
                          "arms or fusion sites")
@@ -103,7 +115,15 @@ def main(argv=None) -> int:
                   extra_nontargets=list(a.also_exclude),
                   max_sets=a.sets, cache=Path(a.cache),
                   rt=a.rt, variant=a.variant)
-    if a.clone:
+    if a.walk:
+        req.walk = True
+        req.plasmid_text = a.walk.read_text()
+        req.walk_region = a.region
+        req.walk_strands = "forward" if a.one_strand else "both"
+        req.read_len = a.read_len
+        req.walk_vector_primers = not a.no_standard_primers
+        req.target = req.target or a.walk.stem
+    elif a.clone:
         req.clone = True
         req.clone_method = a.method
         req.insert_text = a.insert.read_text() if a.insert else None
@@ -136,6 +156,32 @@ def main(argv=None) -> int:
         for c in out.get("candidates", []):
             print(f"  {c['key']!r:32} {c['product']}  ({c['length']} bp)")
         return 3
+    if out.get("kind") == "walk":
+        from primerforge.report import walk_csv, walk_html
+        if not out.get("ok"):
+            print(f"\n{out.get('reason')}")
+            return 1
+        outdir = Path(a.out)
+        outdir.mkdir(parents=True, exist_ok=True)
+        import re as _re
+        safe = _re.sub(r"[^A-Za-z0-9._-]+", "_", out["organism"]).strip("_")
+        w = out["walk"]
+        cov = w["coverage"]
+        print(f"\n{w['length']} bp covered {cov['either_pct']}% "
+              f"({cov['both_pct']}% on both strands) by "
+              f"{len(w['forward']) + len(w['reverse'])} primers "
+              f"({out['n_new']} to order)")
+        for x in w["forward"] + w["reverse"]:
+            tail = "" if x["source"] == "designed" else "   [standard]"
+            print(f"  {x['name']:10} {x['seq']:26} "
+                  f"{'fwd' if x['strand'] == '+' else 'rev'} "
+                  f"reads {x['read_from']}-{x['read_to']}{tail}")
+        for n_ in out.get("notes", []):
+            print(f"  ! {n_}")
+        rpt = walk_html(out, outdir / f"{safe}_walk.html")
+        csvp = walk_csv(out, outdir / f"{safe}_walk.csv")
+        print(f"\nHTML report: {rpt}\nCSV (for ordering): {csvp}")
+        return 0
     if out.get("kind") == "clone":
         from primerforge.report import clone_csv, clone_html
         if not out.get("ok"):

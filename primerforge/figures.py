@@ -204,3 +204,84 @@ def gel_lanes(lanes: list, width: int = 560) -> str:
                      f'fill="{INK}" text-anchor="middle">{size}</text>')
     p.append("</svg>")
     return "".join(p)
+
+
+def walk_map(res: dict, features: list | None = None, width: int = 760) -> str:
+    """The template as a bar, with each sequencing read drawn as an arrow:
+    forward reads above it, reverse reads below."""
+    n = res["length"]
+    r0 = res["region"][0]
+    L = res["template_len"]
+    rows_f = res["forward"]
+    rows_r = res["reverse"]
+    lane_h = 15
+    top_lanes = max(1, len(rows_f))
+    bot_lanes = max(1, len(rows_r))
+    pad_l, pad_r = 86, 18
+    bar_y = 30 + top_lanes * lane_h
+    height = bar_y + 34 + bot_lanes * lane_h + 24
+    plot_w = width - pad_l - pad_r
+
+    def x(off):
+        return pad_l + plot_w * min(max(off, 0), n) / max(n, 1)
+
+    def off(pos):
+        return (pos - r0) % L
+
+    p = [f'<svg viewBox="0 0 {width} {height}" width="100%" role="img" '
+         f'aria-label="sequencing coverage" '
+         f'style="font:11px ui-sans-serif,system-ui">']
+    # the template
+    p.append(f'<rect x="{pad_l}" y="{bar_y}" width="{plot_w}" height="12" '
+             f'rx="3" fill="var(--box,#e9e9e9)"/>')
+    for f in (features or [])[:14]:
+        a, b = off(f["start"]), off(f["end"])
+        if b < a:
+            b = n - 1
+        if b - a < n * 0.012:
+            continue
+        p.append(f'<rect x="{x(a):.1f}" y="{bar_y}" width="{x(b) - x(a):.1f}" '
+                 f'height="12" rx="3" fill="{MUTED}" opacity="0.35"/>')
+        p.append(f'<text x="{(x(a) + x(b)) / 2:.1f}" y="{bar_y + 26}" '
+                 f'fill="{MUTED}" text-anchor="middle">{_e(f["label"][:16])}</text>')
+    p.append(f'<text x="{pad_l}" y="{bar_y - 4 + 24}" fill="{MUTED}">1</text>')
+    p.append(f'<text x="{pad_l + plot_w}" y="{bar_y + 20}" fill="{MUTED}" '
+             f'text-anchor="end">{n} bp</text>')
+
+    def arrow(rows, above):
+        for i, pr in enumerate(rows):
+            a, b = off(pr.read_from), off(pr.read_to)
+            wrap = b < a
+            segs = [(a, n - 1), (0, b)] if wrap else [(a, b)]
+            y = (bar_y - 10 - i * lane_h) if above else (bar_y + 36 + i * lane_h)
+            colour = F_COLOR if above else R_COLOR
+            dash = "" if pr.source == "designed" else ' stroke-dasharray="4 2"'
+            for (s0, s1) in segs:
+                x0, x1 = x(s0), x(s1)
+                if x1 - x0 < 2:
+                    continue
+                if above:
+                    tip = f"{x1:.1f},{y + 3} {x1 - 6:.1f},{y} {x1 - 6:.1f},{y + 6}"
+                else:
+                    tip = f"{x0:.1f},{y + 3} {x0 + 6:.1f},{y} {x0 + 6:.1f},{y + 6}"
+                p.append(f'<line x1="{x0:.1f}" y1="{y + 3}" x2="{x1:.1f}" '
+                         f'y2="{y + 3}" stroke="{colour}" stroke-width="3"'
+                         f'{dash}/>')
+                p.append(f'<polygon points="{tip}" fill="{colour}"/>')
+            p.append(f'<text x="{pad_l - 6}" y="{y + 7}" fill="{MUTED}" '
+                     f'text-anchor="end">{_e(pr.name[:13])}</text>')
+
+    arrow(rows_f, True)
+    arrow(rows_r, False)
+    for h in res["coverage"]["holes"]:
+        a, b = off(h["from"]), off(h["to"])
+        if b < a:
+            b = n - 1
+        p.append(f'<rect x="{x(a):.1f}" y="{bar_y - 2}" '
+                 f'width="{max(2, x(b) - x(a)):.1f}" height="16" rx="3" '
+                 f'fill="none" stroke="{P_COLOR}" stroke-width="2"/>')
+    p.append(f'<text x="{pad_l}" y="{height - 6}" fill="{MUTED}">'
+             f'solid = order it, dashed = standard primer you may already have'
+             f'</text>')
+    p.append("</svg>")
+    return "".join(p)

@@ -30,6 +30,8 @@ EXAMPLES = [
      "RT-qPCR for human GAPDH"),
     ("Cloning",
      "clone my gene into pET-28a with an N-terminal His tag"),
+    ("Sequencing walk",
+     "sequencing primers to cover my whole plasmid"),
     ("No gene \u2014 find one",
      "qPCR for Candida auris"),
 ]
@@ -165,6 +167,44 @@ with st.expander("Settings"):
                               "at most 3 per primer (8-fold) and 1 in the probe.")
 
 plasmid_text, pjob, pfeat, ins_len = None, "auto", None, None
+walk_text, walk_region, walk_strands, read_len, walk_std = None, None, "both", 500, True
+if p.walk:
+    st.markdown("**The sequence to cover** — GenBank keeps the feature names "
+                "and lets the walk reuse standard primers on the vector.")
+    wu = st.file_uploader("Upload the sequence",
+                          type=["gb", "gbk", "genbank", "fa", "fasta", "fna",
+                                "txt", "seq"], key="walk_up")
+    wp = st.text_area("…or paste it", height=90, key="walk_paste")
+    walk_text = (wu.getvalue().decode("utf-8", "replace") if wu
+                 else (wp if wp.strip() else None))
+    wfeats = []
+    if walk_text:
+        try:
+            from primerforge import plasmid as _wpm
+            _wp = _wpm.read_plasmid(walk_text)
+            wfeats = sorted({f["label"] for f in _wp["features"]})
+            st.caption(f"{_wp['name']} · {len(_wp['seq'])} bp · "
+                       f"{'circular' if _wp['circular'] else 'linear'}")
+        except ValueError as e:
+            st.error(str(e))
+            walk_text = None
+    w1, w2, w3 = st.columns(3)
+    choices = ["(the whole sequence)"] + wfeats
+    pick = w1.selectbox("Cover", choices,
+                        index=choices.index(p.walk_region)
+                        if p.walk_region in choices else 0)
+    walk_region = None if pick.startswith("(") else pick
+    walk_strands = w2.radio("Strands", ["both", "forward"], horizontal=True,
+                            index=0 if (p.walk_strands or "both") == "both" else 1,
+                            help="Reading both strands is what most labs "
+                                 "accept as a verified sequence.")
+    read_len = w3.slider("Good bases per read", 300, 800,
+                         int(p.read_len or 500), step=50,
+                         help="Peaks stay sharp for about 500 bases and are "
+                              "readable out to about 750.")
+    walk_std = st.checkbox("Use standard primers already on the vector "
+                           "(M13, T7, SP6 …)", value=True)
+
 insert_text, vector_text, clone_method = None, None, "auto"
 tag_name, tag_pos, clone_enzymes = None, "none", []
 if p.clone:
@@ -285,6 +325,9 @@ go = st.button("Design", type="primary", width="stretch")
 
 # ---------------------------------------------------------------- run
 if go:
+    if p.walk and not walk_text:
+        st.error("Upload or paste the sequence to cover first.")
+        st.stop()
     if p.clone and not vector_text:
         st.error("Upload or paste the destination vector first.")
         st.stop()
@@ -329,7 +372,14 @@ if go:
         tag=(tag_name if tag_pos != "none" else None),
         tag_position=tag_pos,
         enzymes=clone_enzymes,
+        walk=p.walk,
+        walk_region=walk_region,
+        walk_strands=walk_strands,
+        read_len=read_len,
+        walk_vector_primers=walk_std,
     )
+    if p.walk:
+        req.plasmid_text = walk_text
     if p.kind == "plasmid":
         req.host = host.strip() or "Escherichia coli"
 
@@ -658,6 +708,73 @@ def render_clone(out: dict) -> None:
                 st.caption("• " + n_)
 
 
+def render_walk(out: dict) -> None:
+    from primerforge.figures import walk_map
+    w = out["walk"]
+    cov = w["coverage"]
+    st.subheader(f"{out['organism']} · {out['label']}")
+    st.caption(f"{w['length']} bp of a {out['template_len']} bp "
+               f"{'circular' if w['circular'] else 'linear'} sequence · "
+               f"{w['read']} bp reads, {w['dead']} bp dead zone, "
+               f"{w['overlap']} bp overlap · "
+               f"{out['n_new']} primers to order"
+               + (f", {out['n_standard']} standard" if out["n_standard"] else ""))
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Covered", f"{cov['either_pct']}%")
+    c2.metric("On both strands", f"{cov['both_pct']}%")
+    c3.metric("Primers", len(w["forward"]) + len(w["reverse"]))
+    st.html(walk_map(_WalkView(w), out["plasmid"]["features"]))
+    for n_ in out.get("notes", []):
+        st.caption("⚠️ " + n_)
+    rows = []
+    for x in w["forward"] + w["reverse"]:
+        rows.append({
+            "Primer": x["name"],
+            "Sequence (5'→3')": x["seq"],
+            "Direction": "forward" if x["strand"] == "+" else "reverse",
+            "Binds at": x["start"],
+            "Reads": f"{x['read_from']}–{x['read_to']}",
+            "Tm (°C)": x["tm"], "GC (%)": x["gc"], "nt": x["length"],
+            "Order?": "already standard" if x["source"] != "designed" else "yes",
+            "Notes": "; ".join(x["warnings"])})
+    st.dataframe(rows, hide_index=True, width="stretch")
+
+
+class _WalkView:
+    """Lets the figure read a saved walk the same way as a fresh one."""
+    class _P:
+        def __init__(self, d):
+            self.__dict__.update(d)
+
+    def __init__(self, w):
+        self._w = dict(w)
+        self._w["forward"] = [self._P(x) for x in w["forward"]]
+        self._w["reverse"] = [self._P(x) for x in w["reverse"]]
+
+    def __getitem__(self, k):
+        return self._w[k]
+
+
+if out and out.get("kind") == "walk":
+    if not out.get("ok"):
+        st.warning(out.get("reason", "nothing designed"))
+    else:
+        render_walk(out)
+        from primerforge.report import walk_csv, walk_html
+        rd = Path(out["run_dir"])
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", out["organism"]).strip("_") or "walk"
+        hp = walk_html(out, rd / "report.html")
+        cp = walk_csv(out, rd / "primers.csv")
+        d1, d2 = st.columns(2)
+        d1.download_button("HTML report", hp.read_bytes(),
+                           file_name=f"{safe}_walk.html", mime="text/html",
+                           width="stretch")
+        d2.download_button("CSV for ordering", cp.read_bytes(),
+                           file_name=f"{safe}_walk.csv", mime="text/csv",
+                           width="stretch")
+    st.stop()
+
+
 if out and out.get("kind") == "clone":
     if out.get("needs_choice"):
         st.warning(out["reason"])
@@ -937,7 +1054,7 @@ with st.sidebar:
             continue
         stamp = f.parent.name
         when = f"{stamp[4:6]}/{stamp[6:8]} {stamp[9:11]}:{stamp[11:13]}"
-        label = f"{when} · {d['organism']} · {d['mode']}"
+        label = f"{when} · {d.get('organism', 'run')} · {d.get('mode', d.get('kind', ''))}"
         if st.button(label, key=str(f), width="stretch"):
             st.session_state["last"] = d
             st.rerun()

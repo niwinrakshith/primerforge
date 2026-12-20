@@ -552,3 +552,82 @@ def clone_csv(out: dict, path: Path) -> Path:
         w.writeheader()
         w.writerows(rows)
     return path
+
+
+# ==========================================================================
+# Sequencing walk reports
+# ==========================================================================
+class _WalkRows:
+    """Figure-friendly view of a saved walk."""
+    class _P:
+        def __init__(self, d):
+            self.__dict__.update(d)
+
+    def __init__(self, w):
+        self._w = dict(w)
+        self._w["forward"] = [self._P(x) for x in w["forward"]]
+        self._w["reverse"] = [self._P(x) for x in w["reverse"]]
+
+    def __getitem__(self, k):
+        return self._w[k]
+
+
+def walk_html(out: dict, path: Path) -> Path:
+    from .figures import walk_map
+    e = html.escape
+    w = out["walk"]
+    cov = w["coverage"]
+    p = []
+    A = p.append
+    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      f"<title>PrimerForge sequencing walk</title><style>{CSS}</style></head><body>")
+    A(f"<h1>{e(out['organism'])} &middot; {e(out['label'])}</h1>")
+    A(f"<p class=meta>{w['length']} bp of a {out['template_len']} bp "
+      f"{'circular' if w['circular'] else 'linear'} sequence &middot; "
+      f"{w['read']} bp reads &middot; {w['dead']} bp after each primer not "
+      f"called &middot; {w['overlap']} bp overlap &middot; "
+      f"covered {cov['either_pct']}% ({cov['both_pct']}% on both strands)</p>")
+    A(f"<p class=meta>{out['n_new']} primers to order"
+      + (f", {out['n_standard']} standard primers you may already have"
+         if out["n_standard"] else "") + "</p>")
+    for n in out.get("notes", []):
+        A(f"<div class=adj>{e(n)}</div>")
+    A(walk_map(_WalkRows(w), out["plasmid"]["features"]))
+    A("<table><tr><th>Primer</th><th>Sequence (5'&rarr;3')</th><th>Direction</th>"
+      "<th>Binds at</th><th>Reads</th><th>Tm</th><th>GC</th><th>nt</th>"
+      "<th>Order?</th></tr>")
+    for x in w["forward"] + w["reverse"]:
+        A(f"<tr><td>{e(x['name'])}</td><td class=seq>{e(x['seq'])}</td>"
+          f"<td>{'forward' if x['strand'] == '+' else 'reverse'}</td>"
+          f"<td>{x['start']}</td><td>{x['read_from']}&ndash;{x['read_to']}</td>"
+          f"<td>{x['tm']} &deg;C</td><td>{x['gc']}%</td><td>{x['length']}</td>"
+          f"<td>{'standard' if x['source'] != 'designed' else 'yes'}</td></tr>")
+        if x["warnings"]:
+            A(f"<tr><td></td><td colspan=8 class=meta>"
+              f"{e('; '.join(x['warnings']))}</td></tr>")
+    A("</table>")
+    A("<p class=meta>Read lengths are what a good Sanger reaction gives; a "
+      "poor template reads shorter. Confirm coverage against the traces you "
+      "get back.</p></body></html>")
+    path.write_text("".join(p))
+    return path
+
+
+def walk_csv(out: dict, path: Path) -> Path:
+    w = out["walk"]
+    rows = []
+    for x in w["forward"] + w["reverse"]:
+        rows.append({
+            "name": x["name"], "sequence": x["seq"],
+            "direction": "forward" if x["strand"] == "+" else "reverse",
+            "binds_at": x["start"], "tm_C": x["tm"], "gc_pct": x["gc"],
+            "length_nt": x["length"], "reads_from": x["read_from"],
+            "reads_to": x["read_to"],
+            "order": "no (standard primer)" if x["source"] != "designed" else "yes",
+            "notes": "; ".join(x["warnings"])})
+    with open(path, "w", newline="") as fh:
+        wr = csv.DictWriter(fh, fieldnames=list(rows[0]) if rows else ["name"])
+        wr.writeheader()
+        wr.writerows(rows)
+    return path

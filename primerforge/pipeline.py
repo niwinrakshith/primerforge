@@ -55,6 +55,11 @@ class Request:
     tag: str | None = None            # fuse to this vector tag (His, GST ...)
     tag_position: str = "n"           # n | c | none
     enzymes: list = field(default_factory=list)
+    walk: bool = False                # sequencing primer walk
+    walk_region: str | None = None    # a feature name, "insert", or "a-b"
+    walk_strands: str = "both"        # both | forward
+    read_len: int = 500               # good bases per read
+    walk_vector_primers: bool = True
     workdir: Path = Path("runs")
     cache: Path = Path("cache/genomes")
 
@@ -328,12 +333,14 @@ def _slim(meta):
 
 
 def run(req: Request, progress=None) -> dict:
+    if req.walk:
+        return run_walk(req, progress)
+    if req.clone:
+        return run_clone(req, progress)
     if guess_kind(req) == "plasmid":
         return run_plasmid(req, progress)
     if req.rt:
         return run_rt(req, progress)
-    if req.clone:
-        return run_clone(req, progress)
     t0 = time.time()
     log: list[str] = []
 
@@ -1316,7 +1323,7 @@ def run_clone(req, progress=None) -> dict:
     run_dir = Path(req.workdir) / time.strftime("%Y%m%d-%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
     out = {"ok": False, "kind": "clone", "run_dir": str(run_dir),
-           "method": req.clone_method, "notes": []}
+           "mode": "cloning", "method": req.clone_method, "notes": []}
     try:
         ins = _read_insert(req, Path(req.cache), say)
     except AmbiguousGene as e:
@@ -1380,6 +1387,100 @@ def run_clone(req, progress=None) -> dict:
         "designs": [d.as_dict() for d in designs[:max(3, req.max_sets)]],
         "organism": f"{ins['name']} into {vec['name']}",
         "seconds": round(time.time() - t0)})
+    say(f"done in {out['seconds']}s")
+    try:
+        (run_dir / "result.json").write_text(json.dumps(out, default=str))
+    except Exception:                                         # noqa: BLE001
+        pass
+    return out
+
+
+# ==========================================================================
+# Sequencing walks
+# ==========================================================================
+def _walk_region(p: dict, want: str | None) -> tuple:
+    """(start, end, label) of the stretch to sequence."""
+    from . import plasmid as pm
+    L = len(p["seq"])
+    if not want or want.strip().lower() in ("", "all", "whole", "everything",
+                                            "plasmid", "vector"):
+        return 1, L, "the whole sequence"
+    w = want.strip()
+    m = re.fullmatch(r"(\d+)\s*[-:.]+\s*(\d+)", w)
+    if m:
+        a, b = int(m.group(1)), int(m.group(2))
+        return max(1, a), min(L, b) if b <= L else L, f"{a}-{b}"
+    f = pm.find_feature(p, w)
+    if f is None and w.lower() in ("insert", "mcs", "cloning site"):
+        f = (pm.find_feature(p, "MCS") or pm.find_feature(p, "insert")
+             or pm.find_feature(p, "polylinker"))
+    if f is None:
+        raise fetch.FetchError(
+            f"no feature called {want!r} in this sequence; it has: "
+            + ", ".join(sorted({x['label'] for x in p['features']})[:12]))
+    return f["start"], f["end"], f["label"]
+
+
+def run_walk(req, progress=None) -> dict:
+    """Primers whose Sanger reads cover a template end to end."""
+    from . import plasmid as pm
+    from . import sequencing as sq
+    say = progress or (lambda *_: None)
+    t0 = time.time()
+    run_dir = Path(req.workdir) / time.strftime("%Y%m%d-%H%M%S")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    out = {"ok": False, "kind": "walk", "run_dir": str(run_dir),
+           "mode": "sequencing", "notes": []}
+    text = req.plasmid_text or req.insert_text or (req.gene if req.gene and fetch.parse_accession_or_sequence(req.gene) else None)
+    if not text or not text.strip():
+        return {**out, "reason": "paste or upload the sequence to cover "
+                                 "(GenBank, FASTA or plain sequence)"}
+    try:
+        p = pm.annotate(pm.read_plasmid(text), Path(req.cache))
+    except ValueError as e:
+        return {**out, "reason": str(e)}
+    try:
+        a, b, label = _walk_region(p, req.walk_region)
+    except fetch.FetchError as e:
+        return {**out, "reason": str(e)}
+    pad = 0
+    if label != "the whole sequence":
+        # read a little way into the vector on each side, so the junctions
+        # are covered too
+        pad = min(60, len(p["seq"]) // 4)
+        a = ((a - 1 - pad) % len(p["seq"])) + 1
+        b = ((b - 1 + pad) % len(p["seq"])) + 1
+        say(f"  covering {label}, plus {pad} bp either side so the junctions "
+            "are read")
+    say(f"{p['name']}: {len(p['seq'])} bp "
+        f"{'circular' if p['circular'] else 'linear'}")
+    res = sq.plan(p["seq"], p["circular"], region=(a, b),
+                  both_strands=(req.walk_strands != "forward"), plasmid=p,
+                  read=req.read_len,
+                  use_vector_primers=req.walk_vector_primers, say=say)
+    primers = res["forward"] + res["reverse"]
+    out.update({
+        "ok": bool(primers), "organism": p["name"], "label": label,
+        "plasmid": {k: p[k] for k in ("name", "circular", "features",
+                                      "universal_sites", "markers")},
+        "template_len": len(p["seq"]),
+        "walk": {**{k: res[k] for k in ("gaps", "coverage", "region",
+                                        "length", "circular", "read", "dead",
+                                        "overlap", "template_len")},
+                 "forward": [x.as_dict() for x in res["forward"]],
+                 "reverse": [x.as_dict() for x in res["reverse"]]},
+        "n_new": sum(1 for x in primers if x.source == "designed"),
+        "n_standard": sum(1 for x in primers if x.source != "designed"),
+        "seconds": round(time.time() - t0)})
+    if not primers:
+        out["reason"] = "no primer meeting the sequencing rules could be placed"
+    out["notes"] += res.get("notes", [])
+    explained = len(res.get("notes", []))
+    for h in res["coverage"]["holes"][explained:]:
+        out["notes"].append(
+            f"{h['length']} bp at {h['from']}-{h['to']} is not covered: no "
+            "primer meeting the rules binds uniquely near it. A longer read, "
+            "or priming from the other strand, may reach it.")
     say(f"done in {out['seconds']}s")
     try:
         (run_dir / "result.json").write_text(json.dumps(out, default=str))

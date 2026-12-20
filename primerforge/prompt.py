@@ -124,6 +124,15 @@ def _description(text: str, organism: str | None) -> str | None:
     return best
 
 
+WALK_WORDS = re.compile(
+    r"\b(sequenc\w*\s+primers?|primer\s+walk\w*|walk\w*\s+primers?|"
+    r"sanger|read\s+through|verify\s+the\s+(?:whole|entire)|"
+    r"cover\s+the\s+(?:whole|entire)|sequence\s+(?:the|my)\s+\w+)\b", re.I)
+WALK_REGION = re.compile(r"\b(?:over|of|across|covering)\s+(?:the\s+)?"
+                         r"(insert|mcs|whole plasmid|entire plasmid|"
+                         r"whole sequence|[A-Za-z0-9_.-]{2,20})\b", re.I)
+READ_LEN = re.compile(r"(\d{3,4})\s*(?:bp|base|bases)\s*reads?", re.I)
+
 CLONE_WORDS = re.compile(
     r"\b(clone|cloning|cloned|subclone|sub-clone|express(?:ion)? construct|"
     r"gibson|nebuilder|in-?fusion|golden ?gate|moclo|restriction clon\w*|"
@@ -198,7 +207,8 @@ def _rt_prepass(p: "Parsed", text: str) -> None:
     """Decide early whether this is an mRNA (RT-qPCR) request, and if so
     read the organism and the gene symbol, before the generic heuristics
     mistake the organism's common name for a species."""
-    if p.sequence or p.kind == "amr" or p.clone or PLASMID_WORDS.search(text):
+    if (p.sequence or p.kind == "amr" or p.clone or p.walk
+            or PLASMID_WORDS.search(text)):
         return
     rt_word = RT_WORDS.search(text)
     om = RT_ORGANISMS.search(text)
@@ -253,6 +263,10 @@ class Parsed:
     plasmid_job: str | None = None
     insert_len: int | None = None
     clone: bool = False
+    walk: bool = False
+    walk_region: str | None = None
+    walk_strands: str | None = None
+    read_len: int | None = None
     clone_method: str | None = None
     vector_name: str | None = None
     tag: str | None = None
@@ -274,6 +288,15 @@ class Parsed:
             bits.append("**qPCR with probe**" if self.mode == "qpcr" else
                         "**qPCR, SYBR Green**" if self.mode == "sybr"
                         else "**conventional PCR**")
+            return "; ".join(bits)
+        if self.walk:
+            bits = ["**sequencing primer walk**"]
+            bits.append(f"over **{self.walk_region}**" if self.walk_region
+                        else "over the **whole sequence**")
+            bits.append("**one strand**" if self.walk_strands == "forward"
+                        else "**both strands**")
+            if self.read_len:
+                bits.append(f"**{self.read_len} bp** reads")
             return "; ".join(bits)
         if self.clone:
             bits = [f"clone **{self.gene or 'the pasted fragment'}**"]
@@ -364,8 +387,22 @@ def parse(text: str) -> Parsed:
     else:
         p.uncertain.append("assay type not stated — assuming qPCR with probe")
 
+    # ---- sequencing walk
+    if WALK_WORDS.search(t) and not re.search(r"\bqpcr|probe\b", low):
+        p.walk = True
+        rm = WALK_REGION.search(t)
+        if rm:
+            w = rm.group(1).lower()
+            p.walk_region = ("" if w.startswith(("whole", "entire"))
+                             else rm.group(1))
+        if re.search(r"\bone strand|forward only|single strand", low):
+            p.walk_strands = "forward"
+        lm = READ_LEN.search(t)
+        if lm:
+            p.read_len = max(200, min(900, int(lm.group(1))))
+
     # ---- cloning: the destination vector, the method, the tag
-    if CLONE_WORDS.search(t):
+    if CLONE_WORDS.search(t) and not p.walk:
         p.clone = True
         for name, pat in METHOD_WORDS:
             if re.search(pat, t, re.I):
@@ -598,7 +635,7 @@ def parse(text: str) -> Parsed:
 
     # ---- plasmids: the sequence comes from a file; read the job here
     pm = PLASMID_WORDS.search(t)
-    if pm and not p.panels and p.kind != "amr" and not p.clone:
+    if pm and not p.panels and p.kind != "amr" and not p.clone and not p.walk:
         p.kind = "plasmid"
         named = PLASMID_WORDS.search(t)
         vec = next((m.group(2) for m in PLASMID_WORDS.finditer(t) if m.group(2)), None)
@@ -642,6 +679,13 @@ def to_request(p: Parsed, **overrides):
         kw["n_genomes"] = max(3, min(50, p.n_target_genomes))
     if p.n_nontarget_species is not None:
         kw["n_nontarget_species"] = p.n_nontarget_species
+    if p.walk:
+        kw["walk"] = True
+        kw["walk_region"] = p.walk_region
+        kw["walk_strands"] = p.walk_strands or "both"
+        if p.read_len:
+            kw["read_len"] = p.read_len
+        kw["rt"] = False
     if p.clone:
         kw["clone"] = True
         kw["clone_method"] = p.clone_method or "auto"
