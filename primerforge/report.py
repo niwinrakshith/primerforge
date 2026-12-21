@@ -631,3 +631,136 @@ def walk_csv(out: dict, path: Path) -> Path:
         wr.writeheader()
         wr.writerows(rows)
     return path
+
+
+# ==========================================================================
+# SNP genotyping
+# ==========================================================================
+FORMAT_NAME = {"tetra": "tetra-primer ARMS, one tube",
+               "simple": "ARMS, one tube per allele",
+               "qpcr": "allele-specific qPCR, two probes"}
+
+
+def _snp_header(out: dict) -> str:
+    v = out["variant"]
+    bits = [f"{v['ref']}&gt;{v['alt']}"]
+    if v.get("gene"):
+        bits.append(v["gene"])
+    if out.get("organism"):
+        bits.append(out["organism"])
+    return " &middot; ".join(bits)
+
+
+def snp_html(out: dict, path: Path, fmt: str | None = None) -> Path:
+    from .figures import genotype_gel, snp_map
+    e = html.escape
+    v = out["variant"]
+    fmt = fmt or out["recommended"]
+    a = out["assays"][fmt]
+    p = []
+    A = p.append
+    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      f"<title>PrimerForge SNP genotyping</title><style>{CSS}</style>"
+      f"</head><body>")
+    A(f"<h1>{e(v['name'])}</h1>")
+    A(f"<p class=meta>{_snp_header(out)} &middot; {e(FORMAT_NAME[fmt])} "
+      f"&middot; from {e(v['source'])}</p>")
+    A(f"<p class=meta>context: {e(v['flank_left'])}<b>[{e(v['ref'])}/"
+      f"{e(v['alt'])}]</b>{e(v['flank_right'])}</p>")
+    for n in out.get("notes", []) + a.get("warnings", []):
+        A(f"<div class=adj>{e(n)}</div>")
+    A(snp_map(a, v))
+    A("<table><tr><th>Oligo</th><th>Sequence (5'&rarr;3')</th><th>Role</th>"
+      "<th>Tm</th><th>GC</th><th>nt</th><th>Notes</th></tr>")
+    for o in a["oligos"]:
+        role = {"allele-specific": f"specific for {o.get('allele', '')}",
+                "outer": "outer", "common": "common",
+                "probe": f"probe for {o.get('allele', '')}"}.get(
+                    o["kind"], o["kind"])
+        extra = []
+        if o["kind"] == "allele-specific":
+            extra.append(
+                f"3' base = {o['allele']}; deliberate {o['mismatch_class']} "
+                f"mismatch to {o['mismatch_base']} at the third base from "
+                "the 3' end (Ye's position -2)")
+        extra += o["warnings"]
+        A(f"<tr><td>{e(o['name'])}</td><td class=seq>{e(o['seq'])}</td>"
+          f"<td>{e(role)}</td>"
+          f"<td>{o.get('tm_match') or o['tm']} &deg;C</td>"
+          f"<td>{o['gc']}%</td><td>{o['length']}</td>"
+          f"<td class=meta>{e('; '.join(extra))}</td></tr>")
+    A("</table>")
+    lanes = a["check"]["lanes"]
+    if fmt == "qpcr":
+        A("<h2>What you should see</h2><table><tr><th>Genotype</th>"
+          "<th>Channels</th></tr>")
+        for g, chans in a["check"]["channels"].items():
+            A(f"<tr><td>{e(g)}</td><td>{e(', '.join(chans) or 'none')}</td>"
+              f"</tr>")
+        A("</table>")
+    else:
+        A("<h2>Expected gel</h2>")
+        A(genotype_gel({k: v2 for k, v2 in lanes.items()}))
+        A("<table><tr><th>Genotype</th><th>Bands</th></tr>")
+        for g, sizes in lanes.items():
+            A(f"<tr><td>{e(g)}</td><td>"
+              f"{e(', '.join(f'{s} bp' for s in sizes) or 'no band')}</td></tr>")
+        A("</table>")
+    A("<h2>Checks</h2><ul>")
+    for row in a["check"]["cross"]:
+        A(f"<li>{e(row['primer'])}: fires on {e(row['allele'])} "
+          f"({row['mismatches_own']} mismatch), "
+          f"{'FIRES' if row['fires_on_the_other_allele'] else 'refractory'} "
+          f"on the other allele ({row['mismatches_other']} mismatches)</li>")
+    A(f"<li>{e(out['genome_note'])}</li>")
+    for n in a["check"]["notes"]:
+        A(f"<li>{e(n)}</li>")
+    for n in a["check"]["problems"]:
+        A(f"<li><b>{e(n)}</b></li>")
+    A("</ul>")
+    sv = (out.get("survey") or {}).get(fmt)
+    if sv and sv["n_found"]:
+        A(f"<h2>Across {sv['n']} genomes</h2><p class=meta>"
+          f"{sv['n_agree']} of {sv['n_found']} called the allele the genome "
+          f"actually carries ({sv['n_ref']} {e(v['ref'])}, {sv['n_alt']} "
+          f"{e(v['alt'])}).</p>")
+        A("<table><tr><th>Genome</th><th>Base</th><th>Call</th>"
+          "<th>Bands</th></tr>")
+        for r in sv["rows"]:
+            A(f"<tr><td>{e(r['genome'])}</td><td>{e(r['base'] or '-')}</td>"
+              f"<td>{e(r['call'] or e(r['note']))}</td><td>"
+              f"{e(', '.join(str(b) for b in r['bands']))}</td></tr>")
+        A("</table>")
+    A("<p class=meta>Allele-specific PCR depends on the annealing "
+      "temperature: run a gradient first and use the highest temperature "
+      "that still gives the right band, since that is where the wrong "
+      "allele stays silent. Include a known heterozygote where you can."
+      "</p></body></html>")
+    path.write_text("".join(p))
+    return path
+
+
+def snp_csv(out: dict, path: Path, fmt: str | None = None) -> Path:
+    fmt = fmt or out["recommended"]
+    a = out["assays"][fmt]
+    v = out["variant"]
+    rows = []
+    for o in a["oligos"]:
+        rows.append({
+            "name": o["name"], "sequence": o["seq"], "role": o["kind"],
+            "allele": o.get("allele", ""),
+            "tm_C": o.get("tm_match") or o["tm"], "gc_pct": o["gc"],
+            "length_nt": o["length"],
+            "deliberate_mismatch": (
+                f"{o['mismatch_base']} at the 3rd base from the 3' end "
+                f"({o['mismatch_class']} mismatch)"
+                if o["kind"] == "allele-specific" else ""),
+            "variant": f"{v['name']} {v['ref']}>{v['alt']}",
+            "format": fmt,
+            "notes": "; ".join(o["warnings"])})
+    with open(path, "w", newline="") as fh:
+        wr = csv.DictWriter(fh, fieldnames=list(rows[0]) if rows else ["name"])
+        wr.writeheader()
+        wr.writerows(rows)
+    return path

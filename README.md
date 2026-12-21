@@ -41,6 +41,9 @@ Then type what you want, for example:
 - `qpcr primers for Enterobacteriaceae panel - blandm, blakpc, oxa-48like, ctx-m`
 - `RT-qPCR for human GAPDH` — mRNA, across an exon junction
 - `qPCR for mouse Il6 mRNA, SYBR green`
+- `ARMS primers for rs1801133` — SNP genotyping, allele-specific primers
+- `detect rpoB S450L in M. tuberculosis` — a resistance mutation
+- `genotype Factor V Leiden, two tubes`
 - `sequencing primers to cover my whole plasmid` — then upload it
 - `primer walk over the insert, 700 bp reads`
 - `clone my gene into pET-28a with an N-terminal His tag` — then upload both files
@@ -169,6 +172,60 @@ zebrafish, CHO ...).
 
 **SYBR Green** is a third assay type alongside qPCR-with-probe and
 conventional PCR: qPCR-sized products, no probe.
+
+## SNP genotyping (ARMS)
+
+Name a variant and get primers that tell its two alleles apart. The variant
+can be an **rs number** (`rs1801133`), a **well-known name**
+(`MTHFR C677T`, `Factor V Leiden`, `sickle cell`), a **mutation in a gene of
+an organism** (`rpoB S450L in M. tuberculosis`, `gyrA S83L in E. coli`,
+`23S A2143G in H. pylori`), or **your own sequence** with the variant written
+in as `[C/T]`.
+
+An allele-specific primer ends on the variant base. On the other allele that
+last base cannot pair, and a polymerase extends a 3' mismatch badly, so the
+wrong allele stays unamplified — the amplification-refractory mutation system
+(Newton 1989). One terminal mismatch is often not enough, so a second,
+deliberate mismatch goes at **position −2 from the 3' end**, which is the
+third base counting the terminal one as 0 (Ye et al. 2001, *NAR* 29:e88).
+The matched allele then carries one mismatch and still amplifies; the other
+carries two and does not. Which mismatch to add depends on which bases face
+each other, and the two are paired as Ye sets out:
+
+| 3' terminal mismatch | strength | deliberate mismatch added |
+|---|---|---|
+| G/A, C/T | strong | weak (C/A or G/T) |
+| A/A, C/C, G/G, T/T | medium | medium |
+| C/A, G/T | weak | strong (G/A or C/T) |
+
+Three formats are designed and checked, and the one that comes out best is
+shown first:
+
+- **Tetra-primer ARMS** — two allele-specific inner primers and two outer
+  primers in one tube. Each allele gives its own band size and the outer
+  pair gives a control band, so one gel lane is a genotype.
+- **Two tubes** — one allele-specific primer per tube with a shared partner.
+  Chosen automatically when the sequence either side of the variant differs
+  so much in GC that one annealing temperature cannot suit both inner
+  primers; both allele primers then read from the same side.
+- **Allele-specific qPCR** — common primers and one probe per allele, read
+  in two channels. Each probe must sit over the variant and be at least 5 °C
+  apart between the alleles.
+
+Every design is run through a simulated PCR on all three genotypes, and the
+report shows the gel you should see. The checks are: each allele-specific
+primer must fire on its own allele and be refractory on the other; no
+unexpected band in any lane; every 3' end checked across the whole genome
+where the genome is small enough, together with the products those sites
+would make. For a microbial variant the assay is then run in silico on up to
+20 diverse genomes and its call compared with the base each genome actually
+carries.
+
+A coding change is checked against the real protein before anything is
+designed: if codon 450 is not a serine, nothing is designed and you are told
+where the serines nearby are. Numbering conventions that differ by a fixed
+offset are handled — `rpoB S531L` (E. coli numbering) is recognised as
+*M. tuberculosis* S450L and the note says so.
 
 ## Sequencing walks
 
@@ -329,6 +386,18 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
   protein folds or the host tolerates it.
 - Specificity aiming needs the relatives' genomes to contain the gene. If a
   relative is absent from NCBI, it is not checked.
+- SNP genotyping is not checked against the human genome: it is too large to
+  download here, so for a human variant the uniqueness check covers the gene
+  only. Run the outer primers through NCBI Primer-BLAST before ordering.
+- Allele-specific PCR lives or dies by the annealing temperature. Run a
+  gradient and use the highest temperature that still gives the right band;
+  that is where the wrong allele stays silent. Include a known heterozygote.
+- rRNA position numbering (23S A2143G and the like) often follows *E. coli*
+  rather than the organism in hand. If the base at that position is not the
+  one you named, nothing is designed and the nearby positions are listed.
+- An organism with several rRNA operons can be mutant in some copies and not
+  others; a mutant band does not mean every copy is mutant. The report says
+  how many copies there are.
 - A marker shared across a species complex (IS6110 across the TB complex,
   18S across the ape Plasmodium) will amplify those relatives. The report
   says so; that is biology, not a design fault.
@@ -339,7 +408,7 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
 python3 -m pytest tests -q
 ```
 
-28 tests, offline: no network, no BLAST. They cover the adaptive rules, the
+265 tests, offline: no network, no BLAST. They cover the adaptive rules, the
 3'-end binding rule, gene lookup, prompt parsing and the figures, including
 regressions for every bug found during the build.
 
@@ -359,6 +428,7 @@ primerforge/rna.py         transcripts, exon maps, junction-spanning primers
 primerforge/enzymes.py     restriction enzymes, cut geometry, clamp sizes
 primerforge/cloning.py     cloning tails, construct simulation, frame checks
 primerforge/sequencing.py  Sanger read model, primer walks, coverage
+primerforge/snp.py         variants, ARMS primers, allele-specific probes
 primerforge/conserved.py   automatic region search
 primerforge/design.py      Primer3 wrapper, probe post-checks
 primerforge/ispcr.py       BLAST in-silico PCR, scoring
@@ -376,6 +446,15 @@ reports/                   HTML and CSV output
 | Test | Expected | Result |
 |---|---|---|
 | *C. jejuni* `hipO`, qPCR | specific | 5/5 targets, clean against 6 relatives |
+| **rs1801133** (MTHFR C677T), tetra-primer | matches the published assay | our inner primers have the **same 3' ends and the same deliberate mismatch** as the published set (Al-Qazzaz 2024); ours are shorter at the 5' end |
+| Published MTHFR primers, run through our simulator | 407 / 273 / 190 bp | **407 control, 273 for C, 189 for T** — the paper's own table and figure disagree by 3 bp, our arithmetic is self-consistent |
+| **rs6025** (Factor V Leiden), tetra-primer | three resolvable bands | 412 control, 172 G, 288 A; every check passes |
+| **rpoB S450L**, *M. tuberculosis* | detects rifampicin resistance | 415 / 286 / 163 bp; run on 20 diverse genomes, **19/19 called the allele the genome carries** (16 wild type, 3 mutant); one genome lacked the region intact and was reported, not called |
+| `rpoB S531L` (E. coli numbering) | same mutation, renamed | recognised as S450L in *M. tuberculosis* numbering, with a note |
+| `rpoB A450L` and `rpoB S500L` | refuse, do not guess | refused, listing where the named residue really sits |
+| **gyrA S83L**, *E. coli* | fluoroquinolone resistance | 392 / 268 / 168 bp, all checks pass |
+| `23S A2143G` in *H. pylori* | numbering differs between papers | refused with the nearby A positions listed, rather than targeting the wrong base |
+| TB tetra-primer, GC-rich side | should notice | inner primers 10 °C apart flagged, and the **two-tube format recommended instead** |
 | *C. jejuni* 16S rRNA, conventional | **must** cross-react | amplifies *C. coli* and *C. lari* at the same size, ×3 each (three rRNA operons) — correctly flagged |
 | *C. jejuni*, no gene named | finds a unique region | 6 regions, best at 99.7% identity across all targets, clean |
 | *K. pneumoniae* `rcsA`, qPCR | unknown | 3/3 targets, cross-reacts with *K. quasipneumoniae* |
@@ -459,3 +538,15 @@ Worth knowing, because each would have produced quietly wrong output:
 7. **"Klebsiella pneumoniae complex" was treated as a species**, and species
    inside complexes were missed.
 8. **"Helicobacter glmM" was read as a species name** ("Helicobacter glm").
+9. **A matching base was scored as a mismatch.** The mismatch classifier
+   complemented the template base before comparing, so a C sitting opposite
+   a G was called a mismatch and a C/C mismatch was called a match — which
+   chose the wrong deliberate mismatch for every transversion.
+10. **An allele-specific primer's own 3' base was left open in the genome
+   search**, counting four times as many off-target sites as exist. Only the
+   deliberate mismatch is left open now; a primer whose last base cannot
+   pair does not extend.
+11. **Off-target product sizes were short by the forward primer's length**,
+   so the assay's own intended bands were reported as unexpected products.
+12. **NCBI's gene FASTA holds the locus on every assembly it annotates**
+   (GRCh38 and T2T), so every primer appeared to bind twice.

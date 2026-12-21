@@ -13,6 +13,10 @@ Examples
   python run.py --clone --insert gene.fa --vector pET-28a.gb --tag His
   python run.py --clone --target "Klebsiella pneumoniae" --gene rcsA \
                 --vector pET-28a.gb --method gibson --tag-position c
+  python run.py --snp rs1801133
+  python run.py --snp "rpoB S450L" --target "M. tuberculosis" --gene rpoB
+  python run.py --snp "A2143G" --target "H. pylori" --gene 23S --format simple
+  python run.py --snp "412 C>T" --sequence region.fasta
   python run.py --plasmid construct.gb --job insert --feature GFP
   python run.py --plasmid pET-28a.gb --job insert --insert-len 1200
   python run.py --plasmid pET-28a.gb --job feature --feature KanR --mode qpcr
@@ -25,7 +29,8 @@ import sys
 from pathlib import Path
 
 from primerforge.pipeline import Request, run
-from primerforge.report import csv_report, html_report, text_report
+from primerforge.report import (FORMAT_NAME as FORMATS, csv_report,
+                                html_report, text_report)
 
 
 def main(argv=None) -> int:
@@ -51,6 +56,16 @@ def main(argv=None) -> int:
                          "miss strains (auto), never, or always try")
     ap.add_argument("--gene-choice",
                     help="when --gene matches several genes, which one")
+    ap.add_argument("--snp",
+                    help="a variant to genotype: an rs number, a mutation "
+                         "such as 'rpoB S450L' (with --target and --gene), "
+                         "or a position such as '412 C>T' in --sequence")
+    ap.add_argument("--format", dest="snp_format", default="auto",
+                    choices=["auto", "tetra", "simple", "qpcr"],
+                    help="SNP assay format (default: whichever checks out "
+                         "best for this variant)")
+    ap.add_argument("--control-size", type=int, default=450,
+                    help="outer product of a tetra-primer assay (default 450)")
     ap.add_argument("--walk", type=Path,
                     help="sequencing primer walk over this sequence "
                          "(GenBank or FASTA)")
@@ -115,7 +130,16 @@ def main(argv=None) -> int:
                   extra_nontargets=list(a.also_exclude),
                   max_sets=a.sets, cache=Path(a.cache),
                   rt=a.rt, variant=a.variant)
-    if a.walk:
+    if a.snp:
+        req.snp = True
+        req.snp_spec = a.snp
+        req.snp_format = a.snp_format
+        req.control_size = a.control_size
+        req.rt = False
+        if a.sequence:
+            req.snp_sequence = gene
+            req.gene = a.gene
+    elif a.walk:
         req.walk = True
         req.plasmid_text = a.walk.read_text()
         req.walk_region = a.region
@@ -156,6 +180,46 @@ def main(argv=None) -> int:
         for c in out.get("candidates", []):
             print(f"  {c['key']!r:32} {c['product']}  ({c['length']} bp)")
         return 3
+    if out.get("kind") == "snp":
+        from primerforge.report import snp_csv, snp_html
+        if not out.get("ok"):
+            print(f"\n{out.get('reason')}")
+            return 1
+        outdir = Path(a.out)
+        outdir.mkdir(parents=True, exist_ok=True)
+        import re as _re
+        v = out["variant"]
+        safe = _re.sub(r"[^A-Za-z0-9._-]+", "_", v["name"]).strip("_") or "snp"
+        fmt = out["recommended"]
+        asy = out["assays"][fmt]
+        print(f"\n{v['name']}: {v['ref']}>{v['alt']}"
+              + (f" in {v['gene']}" if v["gene"] else "")
+              + f"  ({FORMATS[fmt]})")
+        for o in asy["oligos"]:
+            extra = (f"  3' {o['allele']}, deliberate {o['mismatch_class']} "
+                     "mismatch at the 3rd base from the 3' end"
+                     if o["kind"] == "allele-specific" else
+                     f"  probe for {o['allele']}" if o["kind"] == "probe"
+                     else "")
+            print(f"  {o['name']:18} {o['seq']:32} "
+                  f"Tm {o.get('tm_match') or o['tm']:.1f}{extra}")
+        for g, sizes in asy["check"]["lanes"].items():
+            print(f"  {g:14} "
+                  + (", ".join(f"{x} bp" for x in sizes) or "no band"))
+        for g, ch in (asy["check"].get("channels") or {}).items():
+            print(f"  {g:14} " + (", ".join(ch) or "no signal"))
+        for n_ in out["notes"] + asy.get("warnings", []) \
+                + asy["check"]["notes"] + asy["check"]["problems"]:
+            print(f"  ! {n_}")
+        sv = (out.get("survey") or {}).get(fmt)
+        if sv and sv["n_found"]:
+            print(f"  {sv['n_agree']}/{sv['n_found']} genomes called "
+                  f"correctly ({sv['n_ref']} {v['ref']}, {sv['n_alt']} "
+                  f"{v['alt']})")
+        rpt = snp_html(out, outdir / f"{safe}_snp.html")
+        csvp = snp_csv(out, outdir / f"{safe}_snp.csv")
+        print(f"\nHTML report: {rpt}\nCSV (for ordering): {csvp}")
+        return 0
     if out.get("kind") == "walk":
         from primerforge.report import walk_csv, walk_html
         if not out.get("ok"):

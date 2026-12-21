@@ -285,3 +285,58 @@ def walk_map(res: dict, features: list | None = None, width: int = 760) -> str:
              f'</text>')
     p.append("</svg>")
     return "".join(p)
+
+
+def snp_map(assay: dict, variant: dict, width: int = 760) -> str:
+    """Where each oligo sits around the variant, drawn to scale."""
+    oligos = assay["oligos"]
+    pos = variant["pos"]
+    lo = min(min(o["start"] for o in oligos), pos) - 20
+    hi = max(max(o["end"] for o in oligos), pos) + 20
+    span = max(hi - lo, 1)
+    pad_l, pad_r = 14, 14
+    plot_w = width - pad_l - pad_r
+    lanes = len(oligos)
+    bar_y = 44
+    height = bar_y + 26 + lanes * 18 + 26
+
+    def x(p):
+        return pad_l + plot_w * (p - lo) / span
+
+    p = [f'<svg viewBox="0 0 {width} {height}" width="100%" role="img" '
+         f'aria-label="primer positions around the variant" '
+         f'style="font:11px ui-sans-serif,system-ui">']
+    p.append(f'<rect x="{pad_l}" y="{bar_y}" width="{plot_w}" height="10" '
+             f'rx="3" fill="var(--box,#e9e9e9)"/>')
+    vx = x(pos)
+    p.append(f'<rect x="{vx - 1.5:.1f}" y="{bar_y - 12}" width="3" '
+             f'height="34" fill="{INK}"/>')
+    p.append(f'<text x="{vx:.1f}" y="{bar_y - 17}" fill="{INK}" '
+             f'text-anchor="middle">{_e(variant["ref"])}/'
+             f'{_e(variant["alt"])}</text>')
+    y = bar_y + 26
+    for o in oligos:
+        colour = (P_COLOR if o["kind"] == "probe" else
+                  F_COLOR if o["strand"] == "+" else R_COLOR)
+        a, b = x(o["start"]), x(o["end"] + 1)
+        p.append(f'<rect x="{a:.1f}" y="{y}" width="{max(b - a, 2):.1f}" '
+                 f'height="9" rx="2.5" fill="{colour}" opacity="0.9"/>')
+        tip = b if o["strand"] == "+" else a
+        d = 5 if o["strand"] == "+" else -5
+        if o["kind"] != "probe":
+            p.append(f'<path d="M{tip:.1f},{y} l{d},4.5 l{-d},4.5 z" '
+                     f'fill="{colour}"/>')
+        side = "end" if o["strand"] == "-" and a > plot_w * 0.5 else "start"
+        tx = (a - 4) if side == "end" else (b + 6)
+        p.append(f'<text x="{tx:.1f}" y="{y + 8}" fill="{MUTED}" '
+                 f'text-anchor="{side}">{_e(o["name"])}</text>')
+        y += 18
+    p.append(f'<text x="{pad_l}" y="{height - 8}" fill="{MUTED}">'
+             f'{hi - lo} bp shown</text>')
+    p.append("</svg>")
+    return "".join(p)
+
+
+def genotype_gel(lanes: dict, width: int = 560) -> str:
+    """The three genotypes as gel lanes."""
+    return gel_lanes([(name, sizes) for name, sizes in lanes.items()], width)

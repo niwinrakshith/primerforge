@@ -60,6 +60,11 @@ class Request:
     walk_strands: str = "both"        # both | forward
     read_len: int = 500               # good bases per read
     walk_vector_primers: bool = True
+    snp: bool = False                 # SNP genotyping (ARMS / probes)
+    snp_spec: str | None = None       # rs1801133, "rpoB S450L", "412 C>T"
+    snp_sequence: str | None = None   # pasted sequence, variant as [C/T]
+    snp_format: str = "auto"          # auto | tetra | simple | qpcr
+    control_size: int = 450           # tetra-primer outer product
     workdir: Path = Path("runs")
     cache: Path = Path("cache/genomes")
 
@@ -333,6 +338,8 @@ def _slim(meta):
 
 
 def run(req: Request, progress=None) -> dict:
+    if req.snp:
+        return run_snp(req, progress)
     if req.walk:
         return run_walk(req, progress)
     if req.clone:
@@ -1487,3 +1494,108 @@ def run_walk(req, progress=None) -> dict:
     except Exception:                                         # noqa: BLE001
         pass
     return out
+
+
+# ==========================================================================
+# SNP genotyping
+# ==========================================================================
+SNP_GENOMES = 20          # strains checked for a microbial variant
+
+
+def run_snp(req, progress=None) -> dict:
+    """Allele-specific primers for one single-base variant."""
+    from . import snp
+    say = progress or (lambda *_: None)
+    t0 = time.time()
+    run_dir = Path(req.workdir) / time.strftime("%Y%m%d-%H%M%S")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    out = {"ok": False, "kind": "snp", "mode": "SNP genotyping",
+           "run_dir": str(run_dir), "notes": []}
+    try:
+        v = snp.resolve(spec=req.snp_spec or "", sequence=req.snp_sequence or "",
+                        organism=req.target or "", gene=req.gene or "",
+                        cache=Path(req.cache), genome_cache=Path(req.cache),
+                        say=say)
+    except (snp.VariantError, fetch.FetchError) as e:
+        return {**out, "reason": str(e)}
+    say(f"{v.name}: {v.ref}>{v.alt}"
+        + (f" in {v.gene}" if v.gene else ""))
+    asked = req.snp_format if req.snp_format in snp.FORMATS else "auto"
+    order = ([asked] if asked != "auto" else []) + \
+        [f for f in snp.FORMATS if f != asked]
+    assays = {}
+    for fmt in order:
+        a = snp.design(v, fmt, control=req.control_size, say=say)
+        assays[fmt] = a
+
+    # beyond the sequence itself: the genome, and for microbes, the strains
+    genome_note = ""
+    acc = v.extra.get("accession")
+    survey = {}
+    if acc:
+        try:
+            got = fetch.download_genome(acc, Path(req.cache))
+            genome = fetch.read_fasta(got["fasta"])
+            for fmt, a in assays.items():
+                if not a.get("ok"):
+                    continue
+                oligos = a["primers"] + a.get("probes", [])
+                probes = tuple(x.name for x in a.get("probes", []))
+                gc_ = snp.genome_check(oligos, genome)
+                wanted = set(a.get("sizes", {}).values())
+                a["check"]["notes"] += snp.genome_notes(gc_, wanted, probes)
+                a["check"]["genome"] = gc_["sites"]
+            genome_note = (f"every 3' end checked against the whole {acc} "
+                           "genome, and the products they would make there")
+        except Exception as e:                               # noqa: BLE001
+            genome_note = f"genome check skipped: {str(e)[:80]}"
+        try:
+            survey = _snp_survey(v, assays, req, say)
+        except Exception as e:                               # noqa: BLE001
+            out["notes"].append(f"strain check skipped: {str(e)[:100]}")
+    elif v.extra.get("chromosome_pos"):
+        genome_note = ("checked across the " + (v.gene or "local") +
+                       " sequence only; the human genome is too large to "
+                       "search here, so run the outer primers through "
+                       "NCBI Primer-BLAST before ordering")
+    else:
+        genome_note = "checked across the sequence you gave only"
+
+    rec = snp.recommend(assays, asked)
+    out.update({
+        "ok": rec is not None,
+        "organism": v.organism,
+        "variant": v.as_dict(),
+        "assays": {f: snp.serial(a) for f, a in assays.items()},
+        "recommended": rec, "asked": asked,
+        "genome_note": genome_note, "survey": survey,
+        "seconds": round(time.time() - t0)})
+    out["notes"] = v.notes + out["notes"]
+    if rec is None:
+        out["reason"] = "; ".join(a.get("reason", "") for a in assays.values()
+                                  if not a.get("ok"))
+    say(f"done in {out['seconds']}s")
+    try:
+        (run_dir / "result.json").write_text(json.dumps(out, default=str))
+    except Exception:                                         # noqa: BLE001
+        pass
+    return out
+
+
+def _snp_survey(v, assays: dict, req, say) -> dict:
+    """Each format, run in silico on up to SNP_GENOMES strains."""
+    from . import snp
+    tax = fetch.resolve_taxon(v.organism)
+    picks = fetch.diverse_genomes(tax["tax_id"], n=min(req.n_genomes,
+                                                       SNP_GENOMES))
+    accs = [r["accession"] for r in picks["picked"]]
+    if not accs:
+        return {}
+    say(f"  checking {len(accs)} {tax['organism_name']} genomes")
+    files = fetch.download_genomes(accs, Path(req.cache), progress=say)
+    genomes = {a: fetch.read_fasta(f["fasta"]) for a, f in files.items()}
+    res = {}
+    for fmt, a in assays.items():
+        if a.get("ok"):
+            res[fmt] = snp.strain_survey(a["variant"], a, genomes)
+    return res

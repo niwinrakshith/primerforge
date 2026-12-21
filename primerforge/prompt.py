@@ -133,6 +133,29 @@ WALK_REGION = re.compile(r"\b(?:over|of|across|covering)\s+(?:the\s+)?"
                          r"whole sequence|[A-Za-z0-9_.-]{2,20})\b", re.I)
 READ_LEN = re.compile(r"(\d{3,4})\s*(?:bp|base|bases)\s*reads?", re.I)
 
+SNP_WORDS = re.compile(
+    r"\b(snp|genotyp\w*|allele[- ]specific|arms[- ]pcr|arms\b|tetra[- ]?primer|"
+    r"wild[- ]?type\s+(?:vs|versus|and)\s+mutant|point mutation|"
+    r"detect\s+the\s+\w*\s*mutation|mutation\s+detection|"
+    r"distinguish\s+(?:the\s+)?(?:two\s+)?alleles)\b", re.I)
+SNP_FORMAT = (("tetra", r"\btetra[- ]?primer|\bone tube|single tube|four primers\b"),
+              ("simple", r"\btwo tubes?|one tube per allele|simple arms\b"),
+              ("qpcr", r"\btaqman|probe[- ]based|allele[- ]specific qpcr|"
+                       r"two probes|real[- ]time genotyp\w*\b"))
+RS_ID = re.compile(r"\brs\d{3,12}\b", re.I)
+# a protein change as a standalone token: S450L, E6V. Not H5N1, not T4.
+AA_CHANGE = re.compile(
+    r"(?<![A-Za-z0-9])([ACDEFGHIKLMNPQRSTVWY])(\d{1,4})"
+    r"([ACDEFGHIKLMNPQRSTVWY*])(?![A-Za-z0-9])")
+INLINE_VARIANT = re.compile(
+    r"([ACGTUNacgtun\s]{20,}\[\s*[ACGTacgt]\s*/\s*[ACGTacgt]\s*\]"
+    r"[ACGTUNacgtun\s]{20,})")
+NT_CHANGE = re.compile(r"\b(?:c\.|g\.|position\s+|nt\s+)?(\d{1,7})\s*"
+                       r"([ACGT])\s*(?:>|->|/)\s*([ACGT])\b", re.I)
+BASE_CHANGE = re.compile(r"\b([ACGT])\s*(?:>|->)\s*([ACGT])\b")
+RRNA_GENE = re.compile(r"\b(16S|23S|5S|rrl|rrs|rrn[A-H])\b", re.I)
+
+
 CLONE_WORDS = re.compile(
     r"\b(clone|cloning|cloned|subclone|sub-clone|express(?:ion)? construct|"
     r"gibson|nebuilder|in-?fusion|golden ?gate|moclo|restriction clon\w*|"
@@ -274,6 +297,9 @@ class Parsed:
     enzymes: list = field(default_factory=list)
     rt: bool = False
     variant: str | None = None
+    snp: bool = False
+    snp_spec: str | None = None
+    snp_format: str | None = None
 
     def summary(self) -> str:
         bits = []
@@ -288,6 +314,20 @@ class Parsed:
             bits.append("**qPCR with probe**" if self.mode == "qpcr" else
                         "**qPCR, SYBR Green**" if self.mode == "sybr"
                         else "**conventional PCR**")
+            return "; ".join(bits)
+        if self.snp:
+            bits = ["**SNP genotyping**"]
+            if self.snp_spec:
+                bits.append(f"variant **{self.snp_spec}**")
+            if self.gene:
+                bits.append(f"gene **{self.gene}**")
+            if self.target:
+                bits.append(f"in **{self.target}**")
+            bits.append({"tetra": "**tetra-primer ARMS** (one tube)",
+                         "simple": "**two tubes**, one per allele",
+                         "qpcr": "**allele-specific qPCR**"}.get(
+                             self.snp_format or "",
+                             "**best format for this variant**"))
             return "; ".join(bits)
         if self.walk:
             bits = ["**sequencing primer walk**"]
@@ -345,6 +385,11 @@ class Parsed:
         return "; ".join(bits)
 
 
+def snp_known(text: str) -> str | None:
+    from .snp import known_rsid
+    return known_rsid(text)
+
+
 def _words(name: str) -> set:
     return {w.lower().strip(".") for w in re.split(r"[\s-]+", name or "") if w}
 
@@ -387,8 +432,31 @@ def parse(text: str) -> Parsed:
     else:
         p.uncertain.append("assay type not stated — assuming qPCR with probe")
 
+    # ---- SNP genotyping: an rs number, a named variant, or a sequence
+    # with the variant written in. A coding change (S450L) needs the gene
+    # and organism, so it is picked up at the end, once those are known.
+    rs = RS_ID.search(t)
+    known = snp_known(t)
+    inline = INLINE_VARIANT.search(text or "")
+    if rs or known or inline:
+        p.snp = True
+        if inline:
+            p.sequence = re.sub(r"\s+", "", inline.group(1))
+        if rs:
+            p.snp_spec = rs.group(0).lower()
+            bm = BASE_CHANGE.search(t)
+            if bm:
+                p.snp_spec += " " + bm.group(0)
+        elif known:
+            p.snp_spec = known
+        else:
+            nt = NT_CHANGE.search(t)
+            p.snp_spec = nt.group(0) if nt else ""
+        _snp_format(p, t, low)
+
     # ---- sequencing walk
-    if WALK_WORDS.search(t) and not re.search(r"\bqpcr|probe\b", low):
+    if WALK_WORDS.search(t) and not p.snp \
+            and not re.search(r"\bqpcr|probe\b", low):
         p.walk = True
         rm = WALK_REGION.search(t)
         if rm:
@@ -402,7 +470,7 @@ def parse(text: str) -> Parsed:
             p.read_len = max(200, min(900, int(lm.group(1))))
 
     # ---- cloning: the destination vector, the method, the tag
-    if CLONE_WORDS.search(t) and not p.walk:
+    if CLONE_WORDS.search(t) and not p.walk and not p.snp:
         p.clone = True
         for name, pat in METHOD_WORDS:
             if re.search(pat, t, re.I):
@@ -635,7 +703,8 @@ def parse(text: str) -> Parsed:
 
     # ---- plasmids: the sequence comes from a file; read the job here
     pm = PLASMID_WORDS.search(t)
-    if pm and not p.panels and p.kind != "amr" and not p.clone and not p.walk:
+    if pm and not p.panels and p.kind != "amr" and not p.clone \
+            and not p.walk and not p.snp:
         p.kind = "plasmid"
         named = PLASMID_WORDS.search(t)
         vec = next((m.group(2) for m in PLASMID_WORDS.finditer(t) if m.group(2)), None)
@@ -657,7 +726,45 @@ def parse(text: str) -> Parsed:
         if p.plasmid_job == "insert" and any("assay type not stated" in u for u in p.uncertain):
             p.mode = "conventional"
             p.uncertain = [u for u in p.uncertain if "assay type" not in u]
+    _snp_finish(p, t, low)
     return p
+
+
+def _snp_format(p: "Parsed", t: str, low: str) -> None:
+    for name, pat in SNP_FORMAT:
+        if re.search(pat, t, re.I):
+            p.snp_format = name
+            return
+    if re.search(r"\bqpcr|taqman|probe\b", low):
+        p.snp_format = "qpcr"
+
+
+def _snp_finish(p: "Parsed", t: str, low: str) -> None:
+    """A coding change such as rpoB S450L, and tidying up after either
+    route: for an rs number the gene and organism come from dbSNP, so
+    whatever the sentence looked like is dropped."""
+    if not p.snp and not p.clone and not p.walk and p.kind != "plasmid":
+        aa = AA_CHANGE.search(t)
+        rr = RRNA_GENE.search(t)
+        if aa and rr and p.target and not p.gene:
+            p.gene = rr.group(1)          # 23S A2143G and the like
+        # a token like S450L alongside a gene and an organism is a mutation
+        # name; nothing else in a primer request looks like that
+        if aa and p.gene and p.target and aa.group(0).lower() not in (
+                (p.gene or "").lower(), (p.target or "").lower()):
+            p.snp = True
+            p.snp_spec = aa.group(0)
+            _snp_format(p, t, low)
+    if not p.snp:
+        return
+    p.kind = None
+    p.panels = []
+    if not AA_CHANGE.fullmatch(p.snp_spec or ""):
+        p.target = None
+        p.gene = None
+        p.genes = []
+    p.uncertain = [u for u in p.uncertain
+                   if "assay type" not in u and "organism" not in u.lower()]
 
 
 def to_request(p: Parsed, **overrides):
@@ -679,6 +786,14 @@ def to_request(p: Parsed, **overrides):
         kw["n_genomes"] = max(3, min(50, p.n_target_genomes))
     if p.n_nontarget_species is not None:
         kw["n_nontarget_species"] = p.n_nontarget_species
+    if p.snp:
+        kw["snp"] = True
+        kw["snp_spec"] = p.snp_spec
+        kw["snp_format"] = p.snp_format or "auto"
+        kw["rt"] = False
+        if p.sequence:
+            kw["snp_sequence"] = p.sequence
+            kw["gene"] = None
     if p.walk:
         kw["walk"] = True
         kw["walk_region"] = p.walk_region

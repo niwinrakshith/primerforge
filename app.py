@@ -32,6 +32,10 @@ EXAMPLES = [
      "clone my gene into pET-28a with an N-terminal His tag"),
     ("Sequencing walk",
      "sequencing primers to cover my whole plasmid"),
+    ("SNP genotyping",
+     "ARMS primers for rs1801133"),
+    ("Resistance mutation",
+     "detect rpoB S450L in M. tuberculosis"),
     ("No gene \u2014 find one",
      "qPCR for Candida auris"),
 ]
@@ -205,6 +209,36 @@ if p.walk:
     walk_std = st.checkbox("Use standard primers already on the vector "
                            "(M13, T7, SP6 …)", value=True)
 
+snp_spec, snp_sequence, snp_format, control_size = None, None, "auto", 450
+if p.snp:
+    st.markdown("**The variant** — an rs number, a mutation in a gene "
+                "(with the organism and gene in Settings), or a sequence "
+                "with the variant written in as `[C/T]`.")
+    s1, s2 = st.columns([2, 1])
+    snp_spec = s1.text_input("Variant", value=p.snp_spec or "",
+                             help="rs1801133 · rpoB S450L · 23S A2143G · "
+                                  "412 C>T").strip()
+    FMT = {"auto": "Pick the best one", "tetra": "Tetra-primer, one tube",
+           "simple": "Two tubes, one per allele",
+           "qpcr": "qPCR, one probe per allele"}
+    snp_format = s2.selectbox(
+        "Format", list(FMT), format_func=FMT.get,
+        index=list(FMT).index(p.snp_format) if p.snp_format in FMT else 0,
+        help="Tetra-primer gives a genotype in one gel lane. Two tubes is "
+             "more robust when the sequence either side of the variant "
+             "differs a lot in GC.")
+    sp = st.text_area("Your own sequence (optional) — mark the variant as "
+                      "[C/T], or give its position above",
+                      value=p.sequence if (p.snp and p.sequence) else "",
+                      height=80, key="snp_seq")
+    snp_sequence = sp.strip() or None
+    if snp_format in ("auto", "tetra"):
+        control_size = st.slider("Outer product (tetra-primer only)", 250,
+                                 900, 450, step=25,
+                                 help="The control band. The two allele "
+                                      "bands are fitted inside it, far "
+                                      "enough apart to tell on a gel.")
+
 insert_text, vector_text, clone_method = None, None, "auto"
 tag_name, tag_pos, clone_enzymes = None, "none", []
 if p.clone:
@@ -325,6 +359,10 @@ go = st.button("Design", type="primary", width="stretch")
 
 # ---------------------------------------------------------------- run
 if go:
+    if p.snp and not (snp_spec or snp_sequence):
+        st.error("Name the variant first, or paste a sequence with it "
+                 "marked as [C/T].")
+        st.stop()
     if p.walk and not walk_text:
         st.error("Upload or paste the sequence to cover first.")
         st.stop()
@@ -334,7 +372,7 @@ if go:
     if p.kind == "plasmid" and not plasmid_text:
         st.error("Upload or paste the plasmid first.")
         st.stop()
-    if not organism.strip():
+    if not organism.strip() and not p.snp:
         st.error("Name an organism, gene family or sequence first.")
         st.stop()
 
@@ -377,6 +415,11 @@ if go:
         walk_strands=walk_strands,
         read_len=read_len,
         walk_vector_primers=walk_std,
+        snp=p.snp,
+        snp_spec=snp_spec,
+        snp_sequence=snp_sequence,
+        snp_format=snp_format,
+        control_size=control_size,
     )
     if p.walk:
         req.plasmid_text = walk_text
@@ -755,6 +798,105 @@ class _WalkView:
         return self._w[k]
 
 
+def render_snp(out: dict) -> None:
+    from primerforge.report import FORMAT_NAME
+    v = out["variant"]
+    head = f"{v['ref']}>{v['alt']}"
+    if v.get("gene"):
+        head += f" in {v['gene']}"
+    if out.get("organism"):
+        head += f" · {out['organism']}"
+    st.subheader(v["name"])
+    st.caption(head + " · from " + v["source"])
+    st.code(f"{v['flank_left']}[{v['ref']}/{v['alt']}]{v['flank_right']}",
+            language=None)
+    for n in out.get("notes", []):
+        st.info(n)
+    names = [f for f in ("tetra", "simple", "qpcr")
+             if out["assays"].get(f, {}).get("ok")]
+    order = ([out["recommended"]] +
+             [f for f in names if f != out["recommended"]])
+    labels = [FORMAT_NAME[f] + (" — recommended" if f == out["recommended"]
+                                else "") for f in order]
+    for tab, fmt in zip(st.tabs(labels), order):
+        with tab:
+            _render_assay(out, fmt)
+    bad = [f for f in ("tetra", "simple", "qpcr")
+           if not out["assays"].get(f, {}).get("ok")]
+    for f in bad:
+        st.caption(f"{FORMAT_NAME[f]}: {out['assays'][f].get('reason', '')}")
+
+
+def _render_assay(out: dict, fmt: str) -> None:
+    a = out["assays"][fmt]
+    v = out["variant"]
+    for w in a.get("warnings", []):
+        st.warning(w)
+    st.html(figures.snp_map(a, v))
+    rows = []
+    for o in a["oligos"]:
+        role = {"allele-specific": f"specific for {o.get('allele', '')}",
+                "outer": "outer", "common": "common",
+                "probe": f"probe for {o.get('allele', '')}"}.get(o["kind"],
+                                                                 o["kind"])
+        rows.append({"Oligo": o["name"], "Sequence (5'→3')": o["seq"],
+                     "Role": role,
+                     "Tm": f"{o.get('tm_match') or o['tm']:.1f} °C",
+                     "GC": f"{o['gc']:.0f}%", "nt": o["length"],
+                     "Notes": "; ".join(o["warnings"])})
+    st.dataframe(rows, hide_index=True, width="stretch")
+    mm = [o for o in a["oligos"] if o["kind"] == "allele-specific"]
+    if mm:
+        st.caption("Each allele-specific primer ends on its own allele and "
+                   "carries a deliberate " + mm[0]["mismatch_class"] +
+                   " mismatch at the third base from the 3' end, so the "
+                   "other allele has two mismatches and does not amplify.")
+    if fmt == "qpcr":
+        st.markdown("**What you should see**")
+        st.dataframe([{"Genotype": g, "Channels": ", ".join(c) or "none"}
+                      for g, c in a["check"]["channels"].items()],
+                     hide_index=True, width="stretch")
+    else:
+        st.markdown("**Expected gel**")
+        st.html(figures.genotype_gel(a["check"]["lanes"]))
+    for n in a["check"]["notes"]:
+        st.caption("⚠️ " + n)
+    for n in a["check"]["problems"]:
+        st.error(n)
+    st.caption(out["genome_note"])
+    sv = (out.get("survey") or {}).get(fmt)
+    if sv and sv["n_found"]:
+        st.markdown(f"**Across {sv['n']} genomes** — {sv['n_agree']} of "
+                    f"{sv['n_found']} called the allele the genome carries "
+                    f"({sv['n_ref']} {v['ref']}, {sv['n_alt']} {v['alt']})")
+        with st.expander("Per genome"):
+            st.dataframe([{"Genome": r["genome"], "Base": r["base"] or "—",
+                           "Call": r["call"] or r["note"],
+                           "Bands": ", ".join(str(b) for b in r["bands"])}
+                          for r in sv["rows"]], hide_index=True,
+                         width="stretch")
+    from primerforge.report import snp_csv, snp_html
+    rd = Path(out["run_dir"])
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", v["name"]).strip("_") or "snp"
+    hp = snp_html(out, rd / f"report_{fmt}.html", fmt)
+    cp = snp_csv(out, rd / f"primers_{fmt}.csv", fmt)
+    d1, d2 = st.columns(2)
+    d1.download_button("HTML report", hp.read_bytes(),
+                       file_name=f"{safe}_{fmt}.html", mime="text/html",
+                       width="stretch", key=f"h_{fmt}")
+    d2.download_button("CSV for ordering", cp.read_bytes(),
+                       file_name=f"{safe}_{fmt}.csv", mime="text/csv",
+                       width="stretch", key=f"c_{fmt}")
+
+
+if out and out.get("kind") == "snp":
+    if not out.get("ok"):
+        st.warning(out.get("reason", "nothing designed"))
+    else:
+        render_snp(out)
+    st.stop()
+
+
 if out and out.get("kind") == "walk":
     if not out.get("ok"):
         st.warning(out.get("reason", "nothing designed"))
@@ -1054,7 +1196,8 @@ with st.sidebar:
             continue
         stamp = f.parent.name
         when = f"{stamp[4:6]}/{stamp[6:8]} {stamp[9:11]}:{stamp[11:13]}"
-        label = f"{when} · {d.get('organism', 'run')} · {d.get('mode', d.get('kind', ''))}"
+        who = d.get("organism") or (d.get("variant") or {}).get("name") or "run"
+        label = f"{when} · {who} · {d.get('mode', d.get('kind', ''))}"
         if st.button(label, key=str(f), width="stretch"):
             st.session_state["last"] = d
             st.rerun()
