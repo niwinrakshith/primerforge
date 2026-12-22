@@ -76,6 +76,7 @@ class Request:
     barcode_pair: str | None = None   # one published pair to look at
     barcode_fasta: str | None = None  # the user's own reference sequences
     design_new: bool = True           # also design a pair from the group
+    asked: str | None = None          # what the person typed, for the record
     control_size: int = 450           # tetra-primer outer product
     workdir: Path = Path("runs")
     cache: Path = Path("cache/genomes")
@@ -350,6 +351,13 @@ def _slim(meta):
 
 
 def run(req: Request, progress=None) -> dict:
+    """Every run goes out stamped with when it happened, what was asked,
+    which versions did the work and what was tested."""
+    from .runinfo import stamp
+    return stamp(_dispatch(req, progress), req)
+
+
+def _dispatch(req: Request, progress=None) -> dict:
     if req.barcode:
         return run_barcode(req, progress)
     if req.mutate:

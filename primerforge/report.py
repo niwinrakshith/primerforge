@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import html
 import json
+import re
 from pathlib import Path
 
 from . import figures
@@ -148,6 +149,28 @@ margin:6px 0;font-size:13px}
 margin:2px 0 10px}
 .legend i{display:inline-block;width:11px;height:11px;border-radius:3px;
 margin-right:5px;vertical-align:-1px}
+.head{border-bottom:2px solid var(--ink,#14110f);padding-bottom:10px;
+margin-bottom:6px}
+.stamp{display:flex;flex-wrap:wrap;gap:4px 22px;font-size:12.5px;
+color:#5d574f;margin:10px 0 20px}
+.stamp b{color:#14110f;font-weight:600}
+.methods{background:#f7f6f4;border-radius:8px;padding:14px 16px;
+font-size:14px;margin:10px 0}
+.methods p{margin:0}
+details{margin:10px 0}summary{cursor:pointer;font-size:14px;color:#5d574f}
+.pagebreak{break-before:page}
+@media print{
+ body{max-width:none;padding:0;font-size:11.5pt;color:#000;background:#fff}
+ h1{font-size:19pt}h2{font-size:13pt;break-after:avoid}
+ table,figure,svg,.card{break-inside:avoid}
+ tr{break-inside:avoid}
+ .card{border-color:#999}
+ details{display:block}details>summary{display:none}
+ .noprint{display:none}
+ a[href^="http"]:after{content:" (" attr(href) ")";font-size:9pt;
+ color:#444}
+ @page{margin:16mm 14mm}
+}
 :root{--s1:#257de0;--s2:#f47230;--s3:#00b894;--ink:#14110f;--mut:#5d574f;
 --line:#ddd8d0;--bg:#fff;--box:#f5f3f0}
 @media(prefers-color-scheme:dark){:root{--s1:#338ced;--s2:#e76624;
@@ -158,18 +181,141 @@ margin-right:5px;vertical-align:-1px}
 """
 
 
+# ==========================================================================
+# The shell every report is built in
+# ==========================================================================
+def _stamp_html(out: dict) -> str:
+    """The run's provenance: when, from what, with which versions."""
+    from .runinfo import stamp
+    e = html.escape
+    info = out.get("run") or stamp(dict(out)).get("run") or {}
+    bits = []
+    if info.get("when"):
+        bits.append(f"<span><b>Run</b> {e(info['when'])}</span>")
+    if info.get("run_id"):
+        bits.append(f"<span><b>Id</b> {e(str(info['run_id']))}</span>")
+    code = info.get("code") or {}
+    if code.get("commit"):
+        mark = " + uncommitted changes" if code.get("dirty") else ""
+        bits.append(f"<span><b>PrimerForge</b> {e(code['commit'])}"
+                    f"{e(mark)}</span>")
+    v = info.get("versions") or {}
+    tools = ", ".join(f"{k} {val}" for k, val in v.items()
+                      if "not installed" not in str(val))
+    if tools:
+        bits.append(f"<span><b>Tools</b> {e(tools)}</span>")
+    if info.get("seconds") is not None:
+        bits.append(f"<span><b>Took</b> {e(str(info['seconds']))} s</span>")
+    row = f"<div class=stamp>{''.join(bits)}</div>" if bits else ""
+    asked = info.get("asked")
+    if asked:
+        row += (f"<p class=meta>Asked for: <i>{e(str(asked))}</i></p>")
+    sets = info.get("settings") or {}
+    if sets:
+        row += ("<p class=meta>Settings: "
+                + "; ".join(f"{e(k)} {e(val)}" for k, val in sets.items())
+                + "</p>")
+    return row
+
+
+def _methods_html(out: dict) -> str:
+    from .runinfo import methods
+    text = methods(out)
+    if not text:
+        return ""
+    return ("<h2>Methods, for a paper</h2>"
+            f"<div class=methods><p>{html.escape(text)}</p></div>"
+            "<p class=meta>Written from this run's own numbers. Check it "
+            "against what you actually did at the bench before using it."
+            "</p>")
+
+
+def _appendix_html(out: dict) -> str:
+    from .runinfo import accessions
+    e = html.escape
+    got = accessions(out)
+    if not got:
+        return ""
+    p = ["<details class=pagebreak><summary>Appendix: everything tested "
+         "in this run</summary>"]
+    for group, items in got.items():
+        p.append(f"<h2>{e(group.title())} ({len(items)})</h2>"
+                 "<p class=meta>" + "<br>".join(e(x) for x in items[:400])
+                 + "</p>")
+    p.append("</details>")
+    return "".join(p)
+
+
+LIMITS = ("Candidate designs, screened in silico and documented. They have "
+          "not been tested at the bench. Specificity is only ever against "
+          "the sequences listed here: a strain, allele or species absent "
+          "from the data could not be checked.")
+
+
+def shell(title: str, subtitle: str, body: str, out: dict | None = None,
+          limits: str = LIMITS) -> str:
+    """One document for every mode: same header, same footer, same print
+    rules, whatever the design was."""
+    e = html.escape
+    out = out or {}
+    p = ["<!DOCTYPE html><html><head><meta charset='utf-8'>"
+         "<meta name='viewport' content='width=device-width,"
+         "initial-scale=1'>"
+         f"<title>{e(_plain(title))} - PrimerForge</title>"
+         f"<style>{CSS}</style></head><body>"]
+    p.append(f"<div class=head><h1>{title}</h1>"
+             + (f"<div class=meta>{subtitle}</div>" if subtitle else "")
+             + "</div>")
+    p.append(_stamp_html(out))
+    for n in out.get("notes", []) or []:
+        p.append(f"<div class=adj>{e(str(n))}</div>")
+    p.append(body)
+    p.append(_methods_html(out))
+    p.append(_appendix_html(out))
+    p.append(f"<p class=note>{e(limits)}</p>")
+    p.append("<p class=note noprint>Print this page to PDF from your "
+             "browser (Cmd-P) if you need a copy to attach or sign.</p>")
+    p.append("</body></html>")
+    return "".join(p)
+
+
+TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _plain(markup: str) -> str:
+    """Tags out, entities left alone: for a page title."""
+    return TAG_RE.sub("", markup or "").strip()
+
+
+HEAD_RE = re.compile(r"<h1>(.*?)</h1>", re.S)
+SUB_RE = re.compile(r"\s*<(?:div|p) class=meta>(.*?)</(?:div|p)>", re.S)
+
+
+def shell_auto(body: str, out: dict | None = None,
+               limits: str = LIMITS) -> str:
+    """The same document, taking its title from the body it is given, so
+    each mode writes its own content and nothing else."""
+    title, subtitle = "PrimerForge", ""
+    m = HEAD_RE.search(body)
+    if m:
+        title = m.group(1).strip()
+        body = body[:m.start()] + body[m.end():]
+        sm = SUB_RE.match(body, m.start())
+        if sm:
+            subtitle = sm.group(1).strip()
+            body = body[:sm.start()] + body[sm.end():]
+    return shell(title, subtitle, body, out, limits)
+
+
 def html_report(out: dict, path: Path, top: int = 5) -> Path:
     e = html.escape
     p = []
     A = p.append
-    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
-      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-      f"<title>PrimerForge report</title><style>{CSS}</style></head><body>")
     if not out.get("ok"):
         A(f"<h1>No primer sets passed</h1><p>{e(str(out.get('reason')))}</p>"
           f"<pre>{e(json.dumps(out.get('explain', {}), indent=2))}</pre>"
-          "</body></html>")
-        path.write_text("".join(p))
+          "")
+        path.write_text(shell_auto("".join(p), out))
         return path
 
     A(f"<h1>{e(out['organism'])}</h1>")
@@ -249,8 +395,8 @@ def html_report(out: dict, path: Path, top: int = 5) -> Path:
       "candidate designs and have not been validated at the bench."
       "<br>Non-target genomes tested: "
       + e(", ".join(_pretty(x) for x in out["nontarget_genomes"]))
-      + "</div></body></html>")
-    path.write_text("".join(p))
+      + "</div>")
+    path.write_text(shell_auto("".join(p), out))
     return path
 
 
@@ -305,9 +451,6 @@ def plasmid_html(out: dict, path: Path) -> Path:
     e = html.escape
     p = []
     A = p.append
-    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
-      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-      f"<title>PrimerForge plasmid report</title><style>{CSS}</style></head><body>")
     pl = out["plasmid"]
     A(f"<h1>{e(out['organism'])} &middot; {out['length']} bp</h1>")
     meta = [f"{'circular' if pl.get('circular') else 'linear'}",
@@ -359,8 +502,8 @@ def plasmid_html(out: dict, path: Path) -> Path:
         ev = r["evaluation"]
         A(f"<p class=meta>Host genome: "
           f"{len(ev['nontarget_products'])} product(s)</p>")
-    A("<p class=meta>In-silico predictions; confirm on the bench.</p></body></html>")
-    path.write_text("".join(p))
+    A("<p class=meta>In-silico predictions; confirm on the bench.</p>")
+    path.write_text(shell_auto("".join(p), out))
     return path
 
 
@@ -390,9 +533,6 @@ def rt_html(out: dict, path: Path) -> Path:
     p = []
     A = p.append
     g = out["gene"]
-    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
-      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-      f"<title>PrimerForge RT-qPCR report</title><style>{CSS}</style></head><body>")
     A(f"<h1>{e(g['symbol'])} &middot; {e(g['organism'])}</h1>")
     label = {"qpcr": "RT-qPCR with probe", "sybr": "RT-qPCR, SYBR Green"}.get(
         out["mode"], "RT-PCR")
@@ -442,8 +582,8 @@ def rt_html(out: dict, path: Path) -> Path:
               f"<td>{j['pos']}</td><td>{j['intron']}</td></tr>")
         A("</table>")
     A("<p class=meta>In-silico predictions; confirm on the bench. Always run a "
-      "no-RT control.</p></body></html>")
-    path.write_text("".join(p))
+      "no-RT control.</p>")
+    path.write_text(shell_auto("".join(p), out))
     return path
 
 
@@ -481,9 +621,6 @@ def clone_html(out: dict, path: Path) -> Path:
     p = []
     A = p.append
     ins, vec = out["insert"], out["vector"]
-    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
-      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-      f"<title>PrimerForge cloning report</title><style>{CSS}</style></head><body>")
     A(f"<h1>{e(ins['name'])} &rarr; {e(vec['name'])}</h1>")
     meta = [f"insert {ins['length']} bp from {e(ins['source'])}",
             f"vector {vec['length']} bp"]
@@ -528,8 +665,8 @@ def clone_html(out: dict, path: Path) -> Path:
         for n in d["notes"]:
             A(f"<p class=meta>{e(n)}</p>")
     A("<p class=meta>Predicted from the sequences given; check the construct "
-      "by sequencing.</p></body></html>")
-    path.write_text("".join(p))
+      "by sequencing.</p>")
+    path.write_text(shell_auto("".join(p), out))
     return path
 
 
@@ -579,9 +716,6 @@ def walk_html(out: dict, path: Path) -> Path:
     cov = w["coverage"]
     p = []
     A = p.append
-    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
-      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-      f"<title>PrimerForge sequencing walk</title><style>{CSS}</style></head><body>")
     A(f"<h1>{e(out['organism'])} &middot; {e(out['label'])}</h1>")
     A(f"<p class=meta>{w['length']} bp of a {out['template_len']} bp "
       f"{'circular' if w['circular'] else 'linear'} sequence &middot; "
@@ -609,8 +743,8 @@ def walk_html(out: dict, path: Path) -> Path:
     A("</table>")
     A("<p class=meta>Read lengths are what a good Sanger reaction gives; a "
       "poor template reads shorter. Confirm coverage against the traces you "
-      "get back.</p></body></html>")
-    path.write_text("".join(p))
+      "get back.</p>")
+    path.write_text(shell_auto("".join(p), out))
     return path
 
 
@@ -659,10 +793,6 @@ def snp_html(out: dict, path: Path, fmt: str | None = None) -> Path:
     a = out["assays"][fmt]
     p = []
     A = p.append
-    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
-      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-      f"<title>PrimerForge SNP genotyping</title><style>{CSS}</style>"
-      f"</head><body>")
     A(f"<h1>{e(v['name'])}</h1>")
     A(f"<p class=meta>{_snp_header(out)} &middot; {e(FORMAT_NAME[fmt])} "
       f"&middot; from {e(v['source'])}</p>")
@@ -736,8 +866,8 @@ def snp_html(out: dict, path: Path, fmt: str | None = None) -> Path:
       "temperature: run a gradient first and use the highest temperature "
       "that still gives the right band, since that is where the wrong "
       "allele stays silent. Include a known heterozygote where you can."
-      "</p></body></html>")
-    path.write_text("".join(p))
+      "</p>")
+    path.write_text(shell_auto("".join(p), out))
     return path
 
 
@@ -798,12 +928,6 @@ def mutate_html(out: dict, path: Path, which: int = 0,
     pl = out["plasmid"]
     p = []
     A = p.append
-    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
-      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-      f"<title>PrimerForge mutagenesis</title><style>{CSS}"
-      ".strip{font:12px ui-monospace,monospace;background:#f6f6f6;"
-      "padding:10px;border-radius:6px;overflow-x:auto}"
-      ".old{color:#b3261e}.new{color:#146c2e}</style></head><body>")
     A(f"<h1>{e(r['label'])}</h1>")
     A(f"<p class=meta>{e(pl['name'])} &middot; {pl['length']} bp &middot; "
       f"{'circular' if pl['circular'] else 'linear'}"
@@ -865,8 +989,7 @@ def mutate_html(out: dict, path: Path, which: int = 0,
     if other:
         A("<p class=meta>The other layout was designed too: "
           + ", ".join(e(METHOD_LABEL[m]) for m in other) + ".</p>")
-    A("</body></html>")
-    path.write_text("".join(p))
+    path.write_text(shell_auto("".join(p), out))
     return path
 
 
@@ -905,10 +1028,6 @@ def barcode_html(out: dict, path: Path) -> Path:
     mi = out["marker_info"]
     p = []
     A = p.append
-    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
-      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
-      f"<title>PrimerForge metabarcoding</title><style>{CSS}</style>"
-      f"</head><body>")
     A(f"<h1>{e(out['group'])} &middot; {e(mi['name'])}</h1>")
     A(f"<p class=meta>{e(out['source'])} &middot; measured for "
       f"{e(out['platform'])}</p>")
@@ -1000,8 +1119,7 @@ def barcode_html(out: dict, path: Path) -> Path:
       "listed above and nothing else. A group is only as well represented "
       "as the genomes NCBI holds for it, and the uncultured majority is "
       "not in them at all.</p>")
-    A("</body></html>")
-    path.write_text("".join(p))
+    path.write_text(shell_auto("".join(p), out))
     return path
 
 
@@ -1042,3 +1160,61 @@ def barcode_csv(out: dict, path: Path) -> Path:
         wr.writeheader()
         wr.writerows(rows)
     return path
+
+
+# ==========================================================================
+# One way in
+# ==========================================================================
+WRITERS = {
+    "snp": (snp_html, snp_csv),
+    "mutate": (mutate_html, mutate_csv),
+    "barcode": (barcode_html, barcode_csv),
+    "walk": (walk_html, walk_csv),
+    "clone": (clone_html, clone_csv),
+    "rt": (rt_html, rt_csv),
+    "plasmid": (plasmid_html, plasmid_csv),
+}
+
+
+def writers_for(out: dict) -> tuple:
+    """The pair of writers for whatever kind of run this was."""
+    return WRITERS.get(out.get("kind") or "", (html_report, csv_report))
+
+
+def write_report(out: dict, folder, stem: str = "report") -> dict:
+    """Write the HTML and the CSV for any run, whatever mode produced it."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    make_html, make_csv = writers_for(out)
+    paths = {}
+    paths["html"] = make_html(out, folder / f"{stem}.html")
+    try:
+        paths["csv"] = make_csv(out, folder / f"{stem}.csv")
+    except Exception:                                         # noqa: BLE001
+        pass                      # a run with nothing to order has no CSV
+    return paths
+
+
+def safe_name(*bits) -> str:
+    """A file name from whatever the run was about."""
+    raw = "_".join(str(b) for b in bits if b)
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw)
+    name = re.sub(r"_{2,}", "_", name).strip("_")
+    return (name or "primerforge")[:80]
+
+
+def suggested_name(out: dict) -> str:
+    """What to call the files for this run."""
+    kind = out.get("kind") or "design"
+    who = (out.get("organism") or out.get("group")
+           or (out.get("plasmid") or {}).get("name")
+           or (out.get("variant") or {}).get("name") or "")
+    extra = ""
+    if kind == "mutate" and out.get("results"):
+        extra = out["results"][0].get("label", "")
+    elif kind == "barcode":
+        extra = out.get("marker", "")
+    elif kind == "snp":
+        extra = (out.get("variant") or {}).get("name", "")
+        who = out.get("organism") or ""
+    return safe_name(who, extra, kind)

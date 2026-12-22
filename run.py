@@ -229,6 +229,7 @@ def main(argv=None) -> int:
         print("Error: --target is required (or --plasmid, or --clone)",
               file=sys.stderr)
         return 2
+    req.asked = " ".join(sys.argv[1:])
     try:
         out = run(req)
     except Exception as e:                                # noqa: BLE001

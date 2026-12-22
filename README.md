@@ -179,6 +179,32 @@ zebrafish, CHO ...).
 **SYBR Green** is a third assay type alongside qPCR-with-probe and
 conventional PCR: qPCR-sized products, no probe.
 
+## The report
+
+Every mode writes the same document, whatever the design was: the
+primers, the figures, the checks, then three things that are easy to
+lose and hard to reconstruct later.
+
+**Where it came from.** The date, the request exactly as it was typed,
+the settings that shaped the run, the commit of PrimerForge that did it,
+and the versions of Primer3, BLAST and MAFFT underneath — plus a warning
+when the code had uncommitted changes. Only settings that bear on that
+kind of run are listed: a mutagenesis report does not claim a sequencer.
+
+**A methods paragraph.** Three to six sentences written from the run's
+own numbers, ready to paste into a paper and edit. Each mode has its
+own, naming what it actually did — the Q5 report says kinase, ligase and
+DpnI, the QuikChange one says DpnI and no ligation.
+
+**An appendix** listing every accession tested, so the coverage figures
+can be checked rather than taken on trust.
+
+The whole thing is one HTML file with the stylesheet and the figures
+inside it — nothing is fetched from the internet, so it still opens
+years later from a shared drive. Print it to PDF from the browser and
+the print rules take over: no dark mode, no page-break through a table,
+appendices expanded, and link targets spelled out.
+
 ## Metabarcoding and universal primers
 
 One primer pair for a whole group rather than one organism. Name the
@@ -535,7 +561,7 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
 python3 -m pytest tests -q
 ```
 
-374 tests, offline: no network, no BLAST. They cover the adaptive rules, the
+401 tests, offline: no network, no BLAST. They cover the adaptive rules, the
 3'-end binding rule, gene lookup, prompt parsing and the figures, including
 regressions for every bug found during the build.
 
@@ -558,6 +584,7 @@ primerforge/sequencing.py  Sanger read model, primer walks, coverage
 primerforge/snp.py         variants, ARMS primers, allele-specific probes
 primerforge/mutate.py      edits, mutagenic primers, the plasmid that results
 primerforge/barcode.py     markers, published pairs, coverage, resolution
+primerforge/runinfo.py     versions, provenance, the methods paragraph
 primerforge/conserved.py   automatic region search
 primerforge/design.py      Primer3 wrapper, probe post-checks
 primerforge/ispcr.py       BLAST in-silico PCR, scoring
@@ -575,6 +602,8 @@ reports/                   HTML and CSV output
 | Test | Expected | Result |
 |---|---|---|
 | *C. jejuni* `hipO`, qPCR | specific | 5/5 targets, clean against 6 relatives |
+| Every mode's report, rendered end to end | one shape for all of them | mutagenesis, walk, SNP and metabarcoding reports all carry the same header, print rules, methods paragraph and appendix |
+| A report opened with no internet | must still render | **no script, image, link or font is fetched**; stylesheet and figures are inline, checked by test |
 | Every catalogued 16S primer, against the real E. coli 16S gene | land where their names say | **all six pairs land exactly where E. coli numbering puts them** (27F at 8-27, 515F at 515, 806R ending at 806, 1492R at 1492) |
 | Folmer and Leray amplicons, measured on real insect COI | 658 bp and 313 bp between the primers | **658 and 313 exactly**, from 709 bp and 365 bp amplicons less their primers |
 | 515F/806R across 30 diverse bacteria | high, with known gaps | 96.7%, **missing *Propionibacterium*** — the documented Actinobacteria gap in the EMP pair |

@@ -502,6 +502,7 @@ if go:
     group_choice = clarify.groups_from_answers(answers)
 
     req = Request(
+        asked=st.session_state.prompt.strip(),
         target=organism.strip(),
         gene=(seq_text.strip() or (gene_list[0] if gene_list else None)),
         mode=mode,
