@@ -155,6 +155,26 @@ NT_CHANGE = re.compile(r"\b(?:c\.|g\.|position\s+|nt\s+)?(\d{1,7})\s*"
 BASE_CHANGE = re.compile(r"\b([ACGT])\s*(?:>|->)\s*([ACGT])\b")
 RRNA_GENE = re.compile(r"\b(16S|23S|5S|rrl|rrs|rrn[A-H])\b", re.I)
 
+# --- metabarcoding: one pair for a whole group
+BARCODE_WORDS = re.compile(
+    r"\b(metabarcod\w*|barcod\w*|amplicon sequencing|amplicon survey|"
+    r"microbiome|microbiota|community profil\w*|universal primers?|"
+    r"edna|environmental dna|16s (?:survey|sequencing|profiling|amplicon)|"
+    r"its sequencing|mycobiome)\b", re.I)
+MARKER_WORD = (("16S", r"\b16s\b"), ("18S", r"\b18s\b"),
+               ("ITS", r"\bits\b|\bits1\b|\bits2\b|mycobiome"),
+               ("COI", r"\bco1\b|\bcoi\b|\bcox1\b|folmer|leray"),
+               ("rbcL", r"\brbcl\b"), ("matK", r"\bmatk\b"),
+               ("trnL", r"\btrnl\b|p6 loop"), ("23S", r"\b23s\b"))
+PLATFORM_WORD = (("miseq-2x300", r"2\s*[x×]\s*300|miseq v3"),
+                 ("miseq-2x250", r"2\s*[x×]\s*250|miseq v2"),
+                 ("nextseq-2x150", r"2\s*[x×]\s*150|nextseq"),
+                 ("novaseq-2x250", r"novaseq"),
+                 ("iseq-2x150", r"\biseq\b"),
+                 ("pacbio", r"pacbio|hifi"),
+                 ("nanopore", r"nanopore|minion|oxford"),
+                 ("sanger", r"\bsanger\b"))
+
 # --- site-directed mutagenesis
 MUT_WORDS = re.compile(
     r"\b(site[- ]directed mutagenesis|mutagenesis|mutagenic|quikchange|"
@@ -313,6 +333,11 @@ class Parsed:
     snp: bool = False
     snp_spec: str | None = None
     snp_format: str | None = None
+    barcode: bool = False
+    marker: str | None = None
+    group: str | None = None
+    platform: str | None = None
+    barcode_pair: str | None = None
     mutate: bool = False
     mutate_spec: str | None = None
     mutate_method: str | None = None
@@ -331,6 +356,22 @@ class Parsed:
             bits.append("**qPCR with probe**" if self.mode == "qpcr" else
                         "**qPCR, SYBR Green**" if self.mode == "sybr"
                         else "**conventional PCR**")
+            return "; ".join(bits)
+        if self.barcode:
+            from .barcode import MARKERS
+            bits = ["**metabarcoding**"]
+            if self.group:
+                bits.append(f"across **{self.group}**")
+            if self.marker:
+                bits.append(f"on **{MARKERS[self.marker]['name']}**")
+            if self.barcode_pair:
+                bits.append(f"looking at **{self.barcode_pair}**")
+            if self.platform:
+                from .barcode import PLATFORMS
+                bits.append("for **"
+                            + PLATFORMS[self.platform]["name"] + "**")
+            bits.append("published pairs measured on this group, and a new "
+                        "pair designed from it")
             return "; ".join(bits)
         if self.mutate:
             bits = ["**site-directed mutagenesis**"]
@@ -462,12 +503,36 @@ def parse(text: str) -> Parsed:
     else:
         p.uncertain.append("assay type not stated — assuming qPCR with probe")
 
+    # ---- metabarcoding: one pair for a whole group
+    known_pair = _barcode_pair_name(t)
+    if BARCODE_WORDS.search(t) or known_pair:
+        p.barcode = True
+        p.barcode_pair = known_pair
+        for name, pat in MARKER_WORD:
+            if re.search(pat, t, re.I):
+                p.marker = name
+                break
+        for name, pat in PLATFORM_WORD:
+            if re.search(pat, t, re.I):
+                p.platform = name
+                break
+        if known_pair and not p.marker:
+            from .barcode import find_pair
+            got = find_pair(known_pair)
+            if got:
+                p.marker = got.marker
+        # whatever named the method, the marker, the pair or the machine
+        # is not the group, so take those words out before the organism is
+        # read off the sentence
+        t = _strip_barcode_words(t, known_pair)
+        low = t.lower()
+
     # ---- site-directed mutagenesis: making a change, not detecting one.
     # An edit written out in full ("insert FLAG after residue 5") says so
     # by itself; a bare change ("S450L") could as easily be a variant to
     # detect, so that one needs a mutagenesis word beside it.
     spec, explicit = _mut_spec(t)
-    if explicit or (MUT_WORDS.search(t) and spec) or MUT_WORDS.search(t):
+    if (explicit or MUT_WORDS.search(t)) and not p.barcode:
         p.mutate = True
         p.mutate_spec = spec
         for name, pat in MUT_METHOD:
@@ -484,7 +549,7 @@ def parse(text: str) -> Parsed:
     rs = RS_ID.search(t)
     known = snp_known(t)
     inline = INLINE_VARIANT.search(text or "")
-    if (rs or known or inline) and not p.mutate:
+    if (rs or known or inline) and not p.mutate and not p.barcode:
         p.snp = True
         if inline:
             p.sequence = re.sub(r"\s+", "", inline.group(1))
@@ -773,11 +838,99 @@ def parse(text: str) -> Parsed:
             p.mode = "conventional"
             p.uncertain = [u for u in p.uncertain if "assay type" not in u]
     _snp_finish(p, t, low)
+    if p.barcode:
+        p.kind = None
+        p.panels = []
+        _barcode_group(p, t)
+        p.target = p.group
+        p.uncertain = [u for u in p.uncertain if "assay type" not in u]
     if p.mutate:
         p.kind = None
         p.panels = []
         p.uncertain = [u for u in p.uncertain if "assay type" not in u]
     return p
+
+
+GROUP_WORDS = re.compile(
+    r"\b(bacteria|archaea|prokaryotes?|fungi|fungal|yeasts?|animals?|"
+    r"insects?|arthropods?|fish|invertebrates?|vertebrates?|eukaryotes?|"
+    r"protists?|plankton|plants?|algae|microbiome|microbiota|soil|gut|"
+    r"water|sediment|diet)\b", re.I)
+GROUP_CANON = {"fungal": "fungi", "prokaryote": "bacteria",
+               "prokaryotes": "bacteria", "yeasts": "yeast",
+               "animals": "animals", "insects": "insects",
+               "plants": "plants", "eukaryotes": "eukaryotes",
+               "protists": "protists", "microbiota": "bacteria",
+               "microbiome": "bacteria", "soil": "bacteria",
+               "gut": "bacteria", "water": "bacteria",
+               "sediment": "bacteria", "arthropods": "arthropods"}
+
+
+def _strip_barcode_words(t: str, pair: str | None) -> str:
+    """Whatever named the method, the marker, the pair or the machine is
+    not the group being surveyed."""
+    out = BARCODE_WORDS.sub(" ", t)
+    for _, pat in MARKER_WORD:
+        out = re.sub(pat, " ", out, flags=re.I)
+    for _, pat in PLATFORM_WORD:
+        out = re.sub(pat, " ", out, flags=re.I)
+    if pair:
+        from .barcode import find_pair
+        got = find_pair(pair)
+        for word in ([got.name, got.fname, got.rname] if got else []):
+            out = out.replace(word, " ")
+    out = re.sub(r"\b(miseq|novaseq|nextseq|iseq|illumina|pacbio|hifi|"
+                 r"nanopore|minion|oxford|sanger|v2|v3)\b", " ", out,
+                 flags=re.I)
+    out = re.sub(r"\b(primers?|pairs?|coverage|cover|covers|survey|"
+                 r"sequencing|run|runs|how well|does|design|designed|"
+                 r"across|profiling|amplicon|reads?)\b", " ", out,
+                 flags=re.I)
+    return re.sub(r"\s{2,}", " ", out).strip()
+
+
+def _barcode_group(p: "Parsed", t: str) -> None:
+    """The group to cover: a named taxon if there is one, else the plain
+    word for it (bacteria, fungi, insects)."""
+    if p.group:
+        return
+    gm = GROUP_WORDS.search(t)
+    plain = None
+    if gm:
+        word = gm.group(1).lower()
+        plain = GROUP_CANON.get(word, word)
+    # a real taxon name beats the plain word: "fungi in soil" is fungi,
+    # but "Bifidobacterium" is Bifidobacterium
+    taxon = p.target
+    if taxon and GROUP_WORDS.fullmatch(taxon or ""):
+        taxon = None
+    p.group = taxon or plain
+    if p.group is None:
+        p.uncertain.append("no group named, so bacteria were assumed")
+        p.group = "bacteria"
+
+
+def _barcode_pair_name(t: str) -> str | None:
+    """A published pair named outright: 515F/806R, ITS1F, Folmer ..."""
+    from .barcode import PAIRS
+    low = t.lower()
+    for p in PAIRS:
+        for name in (p.name, p.fname + "/" + p.rname):
+            if name.lower() in low:
+                return p.name
+    for p in PAIRS:
+        for one in (p.fname, p.rname):
+            if len(one) >= 4 and re.search(
+                    r"(?<![A-Za-z0-9])" + re.escape(one.lower())
+                    + r"(?![A-Za-z0-9])", low):
+                return p.name
+    if re.search(r"\bfolmer\b", low):
+        return "LCO1490/HCO2198"
+    if re.search(r"\bleray\b", low):
+        return "mlCOIintF/jgHCO2198"
+    if re.search(r"\bearth microbiome\b|\bemp\b", low):
+        return "515F/806R"
+    return None
 
 
 def _mut_spec(t: str) -> tuple:
@@ -856,6 +1009,17 @@ def to_request(p: Parsed, **overrides):
         kw["n_genomes"] = max(3, min(50, p.n_target_genomes))
     if p.n_nontarget_species is not None:
         kw["n_nontarget_species"] = p.n_nontarget_species
+    if p.barcode:
+        kw["barcode"] = True
+        kw["marker"] = p.marker
+        kw["group"] = p.group or p.target
+        kw["barcode_pair"] = p.barcode_pair
+        kw["rt"] = False
+        kw["snp"] = False
+        if p.platform:
+            kw["platform"] = p.platform
+        if p.sequence:
+            kw["barcode_fasta"] = p.sequence
     if p.mutate:
         kw["mutate"] = True
         kw["mutate_spec"] = p.mutate_spec

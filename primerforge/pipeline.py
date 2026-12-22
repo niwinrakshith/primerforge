@@ -69,6 +69,13 @@ class Request:
     mutate_method: str = "auto"       # auto | q5 | quikchange
     mutate_feature: str | None = None  # which CDS the residue numbers mean
     host: str | None = None           # codon usage for a new residue
+    barcode: bool = False             # metabarcoding / universal primers
+    marker: str | None = None         # 16S, 18S, ITS, COI, rbcL, matK, trnL
+    group: str | None = None          # the group to cover
+    platform: str = "miseq-2x300"     # what it will be sequenced on
+    barcode_pair: str | None = None   # one published pair to look at
+    barcode_fasta: str | None = None  # the user's own reference sequences
+    design_new: bool = True           # also design a pair from the group
     control_size: int = 450           # tetra-primer outer product
     workdir: Path = Path("runs")
     cache: Path = Path("cache/genomes")
@@ -343,6 +350,8 @@ def _slim(meta):
 
 
 def run(req: Request, progress=None) -> dict:
+    if req.barcode:
+        return run_barcode(req, progress)
     if req.mutate:
         return run_mutate(req, progress)
     if req.snp:
@@ -1692,3 +1701,111 @@ def _mut_row(r: dict) -> dict:
         by[m] = keep
     return {"label": r["label"], "edit": r["edit"], "by_method": by,
             "recommended": r["recommended"]}
+
+
+# ==========================================================================
+# Metabarcoding
+# ==========================================================================
+def run_barcode(req, progress=None) -> dict:
+    """One primer pair for a whole group: assess the published ones, and
+    design one from the group's own sequences."""
+    from . import barcode as bc
+    say = progress or (lambda *_: None)
+    t0 = time.time()
+    run_dir = Path(req.workdir) / time.strftime("%Y%m%d-%H%M%S")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    group = req.group or req.target or ""
+    marker = bc.pick_marker(group, req.marker)
+    out = {"ok": False, "kind": "barcode", "mode": "metabarcoding",
+           "run_dir": str(run_dir), "group": group, "marker": marker,
+           "marker_info": bc.MARKERS[marker], "platform": req.platform,
+           "notes": []}
+
+    if req.barcode_fasta and req.barcode_fasta.strip():
+        seqs = bc.read_fasta_text(req.barcode_fasta)
+        if len(seqs) < 2:
+            return {**out, "reason": "that FASTA has fewer than two "
+                                     "sequences to measure anything against"}
+        source = f"the {len(seqs)} sequences you gave"
+        out["organism"] = group or "your sequences"
+        say(f"{len(seqs)} sequences from your file")
+    else:
+        if not group:
+            return {**out, "reason": "name the group to cover, for example "
+                                     "bacteria, fungi, insects or "
+                                     "Enterobacteriaceae"}
+        try:
+            got = bc.reference_set(group, marker, min(req.n_genomes, 40),
+                                   Path(req.cache), say=say)
+        except fetch.FetchError as e:
+            return {**out, "reason": str(e)}
+        if not got.get("ok"):
+            return {**out, "reason": got["reason"]}
+        seqs = got["seqs"]
+        source = (f"{len(seqs)} {bc.MARKERS[marker]['name']} sequences "
+                  f"pulled from NCBI genomes")
+        out["organism"] = got["organism"]
+        if got.get("missing"):
+            out["notes"].append(
+                f"{len(got['missing'])} genomes had no "
+                f"{bc.MARKERS[marker]['name']} annotated and were left out")
+    if len(seqs) < 4:
+        out["notes"].append(
+            f"only {len(seqs)} sequences: a coverage figure from so few "
+            "says little about the group as a whole")
+
+    ref16s = bc.ecoli_16s(Path(req.cache)) if marker == "16S" else None
+    say("checking the published pairs")
+    rows = bc.assess(seqs, marker, req.platform, ref16s, say=say)
+    if req.barcode_pair:
+        want = bc.find_pair(req.barcode_pair)
+        if want is None:
+            out["notes"].append(
+                f"no pair called {req.barcode_pair!r} is in the catalogue; "
+                "all of them for this marker are shown instead")
+        else:
+            rows = [r for r in rows if r["pair"]["name"] == want.name] + \
+                   [r for r in rows if r["pair"]["name"] != want.name]
+    designed = []
+    if req.design_new and len(seqs) >= 4:
+        say("designing a pair from this group's own alignment")
+        try:
+            want_size = _size_window(req.platform)
+            designed = bc.design_pairs(seqs, run_dir, want_size,
+                                       req.platform, 3, say=say)
+        except Exception as e:                                # noqa: BLE001
+            out["notes"].append(f"could not design from the alignment: "
+                                f"{str(e)[:120]}")
+    out.update({
+        "ok": bool(rows),
+        "n_sequences": len(seqs), "source": source,
+        "published": rows, "best": bc.best_of(rows),
+        "designed": [_bc_row(c) for c in designed],
+        "sequences": {k: len(v) for k, v in list(seqs.items())[:60]},
+        "seconds": round(time.time() - t0)})
+    if not rows:
+        out["reason"] = f"no published pairs are catalogued for {marker}"
+    say(f"done in {out['seconds']}s")
+    try:
+        (run_dir / "result.json").write_text(json.dumps(out, default=str))
+    except Exception:                                         # noqa: BLE001
+        pass
+    return out
+
+
+def _size_window(platform: str) -> tuple:
+    """What length of amplicon suits the run."""
+    from . import barcode as bc
+    plat = bc.PLATFORMS.get(platform) or bc.PLATFORMS["miseq-2x300"]
+    if not plat["paired"]:
+        return (400, min(1200, plat["read"]))
+    reach = 2 * plat["read"]
+    return (max(150, int(reach * 0.45)), reach - 60)
+
+
+def _bc_row(c: dict) -> dict:
+    """A designed pair as plain data."""
+    cov = {k: v for k, v in c["coverage"].items() if k != "rows"}
+    return {"forward": c["forward"], "reverse": c["reverse"],
+            "coverage": cov, "resolution": c["resolution"], "fit": c["fit"],
+            "variability": c["variability"]}

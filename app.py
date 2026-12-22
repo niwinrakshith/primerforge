@@ -36,6 +36,8 @@ EXAMPLES = [
      "ARMS primers for rs1801133"),
     ("Make a mutation",
      "site-directed mutagenesis S450L in my plasmid"),
+    ("Metabarcoding",
+     "16S metabarcoding of soil bacteria, MiSeq 2x300"),
     ("Resistance mutation",
      "detect rpoB S450L in M. tuberculosis"),
     ("No gene \u2014 find one",
@@ -210,6 +212,52 @@ if p.walk:
                               "readable out to about 750.")
     walk_std = st.checkbox("Use standard primers already on the vector "
                            "(M13, T7, SP6 …)", value=True)
+
+bc_group, bc_marker, bc_platform, bc_pair, bc_fasta, bc_design = (
+    None, None, "miseq-2x300", None, None, True)
+if p.barcode:
+    from primerforge import barcode as _bc
+    st.markdown("**One primer pair for a whole group** — the published "
+                "pairs are measured against real sequences for the group "
+                "you name, and a new pair is designed from them.")
+    b1, b2, b3 = st.columns([2, 1, 1])
+    bc_group = b1.text_input("Group to cover", value=p.group or "",
+                             help="bacteria · fungi · insects · "
+                                  "Enterobacteriaceae · Aspergillus").strip()
+    MK = {k: f"{v['name']} — {v['for']}" for k, v in _bc.MARKERS.items()}
+    guess = p.marker or _bc.pick_marker(bc_group)
+    bc_marker = b2.selectbox("Marker", list(MK), format_func=MK.get,
+                             index=list(MK).index(guess)
+                             if guess in MK else 0)
+    PL = {k: v["name"] for k, v in _bc.PLATFORMS.items()}
+    bc_platform = b3.selectbox(
+        "Sequencer", list(PL), format_func=PL.get,
+        index=list(PL).index(p.platform) if p.platform in PL else 0,
+        help="Decides whether the amplicon is short enough for the reads "
+             "to meet and be merged.")
+    st.caption(_bc.MARKERS[bc_marker]["note"])
+    b4, b5 = st.columns([2, 1])
+    names = ["(all of them)"] + [x.name for x in _bc.pairs_for(bc_marker)]
+    want = p.barcode_pair if p.barcode_pair in names else "(all of them)"
+    pick = b4.selectbox("Look at one pair first", names,
+                        index=names.index(want))
+    bc_pair = None if pick.startswith("(") else pick
+    bc_design = b5.checkbox("Design a new pair too", value=True,
+                            help="Built from the alignment of this group's "
+                                 "own sequences.")
+    with st.expander("Use my own reference sequences instead of NCBI's"):
+        bu = st.file_uploader("FASTA of the marker (a SILVA, UNITE or BOLD "
+                              "export works)",
+                              type=["fa", "fasta", "fna", "txt"],
+                              key="bc_up")
+        bp = st.text_area("…or paste it", height=80, key="bc_paste")
+        bc_fasta = (bu.getvalue().decode("utf-8", "replace") if bu
+                    else (bp if bp.strip() else None))
+        if bc_fasta:
+            got = _bc.read_fasta_text(bc_fasta)
+            st.caption(f"{len(got)} sequences, "
+                       f"{min((len(v) for v in got.values()), default=0)}-"
+                       f"{max((len(v) for v in got.values()), default=0)} bp")
 
 mut_text, mut_spec, mut_method, mut_feature, mut_host = None, None, "auto", None, None
 if p.mutate:
@@ -423,6 +471,9 @@ go = st.button("Design", type="primary", width="stretch")
 
 # ---------------------------------------------------------------- run
 if go:
+    if p.barcode and not (bc_group or bc_fasta):
+        st.error("Name the group to cover, or upload your own sequences.")
+        st.stop()
     if p.mutate and not mut_text:
         st.error("Upload or paste the sequence to change first.")
         st.stop()
@@ -442,7 +493,7 @@ if go:
     if p.kind == "plasmid" and not plasmid_text:
         st.error("Upload or paste the plasmid first.")
         st.stop()
-    if not organism.strip() and not p.snp and not p.mutate:
+    if not organism.strip() and not p.snp and not p.mutate and not p.barcode:
         st.error("Name an organism, gene family or sequence first.")
         st.stop()
 
@@ -485,6 +536,13 @@ if go:
         walk_strands=walk_strands,
         read_len=read_len,
         walk_vector_primers=walk_std,
+        barcode=p.barcode,
+        group=bc_group,
+        marker=bc_marker,
+        platform=bc_platform,
+        barcode_pair=bc_pair,
+        barcode_fasta=bc_fasta,
+        design_new=bc_design,
         mutate=p.mutate,
         mutate_spec=mut_spec,
         mutate_method=mut_method,
@@ -874,6 +932,102 @@ class _WalkView:
         return self._w[k]
 
 
+def render_barcode(out: dict) -> None:
+    from primerforge.barcode import PLATFORMS, with_adapters
+    from primerforge.report import barcode_csv, barcode_html
+    mi = out["marker_info"]
+    st.subheader(f"{out['group']} · {mi['name']}")
+    st.caption(f"{out['source']} · measured for "
+               f"{PLATFORMS.get(out['platform'], {}).get('name', out['platform'])}")
+    st.caption(mi["note"])
+    for n in out.get("notes", []):
+        st.info(n)
+    best = out.get("best")
+    if best:
+        st.success(
+            f"{best['pair']['name']} covers {best['strict']['pct']:.1f}% of "
+            f"this group and tells {best['resolution']['pct']:.1f}% of its "
+            "sequences apart"
+            + ("." if best["fit"]["ok"] else ", but does not fit the run."))
+    st.markdown("**Published pairs, measured on this group**")
+    st.html(figures.coverage_bars(out["published"]))
+    rows = []
+    for r in out["published"]:
+        pr, stx = r["pair"], r["strict"]
+        rows.append({
+            "Pair": pr["name"], "Region": pr["region"],
+            "Covers": f"{stx['pct']:.1f}%",
+            "Relaxed": f"{r['relaxed']['pct']:.1f}%",
+            "Amplicon": (f"{stx['size_min']}-{stx['size_max']} bp"
+                         if stx["size_min"] else "—"),
+            "Tells apart": f"{r['resolution']['pct']:.1f}%",
+            "On this run": "fits" if r["fit"]["ok"]
+            else "; ".join(r["fit"]["notes"]),
+            "From": pr["source"]})
+    st.dataframe(rows, hide_index=True, width="stretch")
+    st.caption("Covers: amplified with no mismatch in the last five bases "
+               "and at most three anywhere. Tells apart: the share of "
+               "sequences whose amplicon differs from every other — the "
+               "ceiling on what the sequencing can resolve.")
+    for r in out["published"]:
+        if r["strict"]["genera_lost"]:
+            st.warning(f"{r['pair']['name']} misses these genera outright: "
+                       + ", ".join(r["strict"]["genera_lost"]))
+    with st.expander("The oligos"):
+        orows = []
+        for r in out["published"]:
+            pr = r["pair"]
+            pos = r.get("ecoli") or {}
+            for role, name, seq, fold in (
+                    ("forward", pr["fname"], pr["forward"], pr["fold"][0]),
+                    ("reverse", pr["rname"], pr["reverse"], pr["fold"][1])):
+                orows.append({"Pair": pr["name"], "Primer": name,
+                              "Sequence (5'→3')": seq, "nt": len(seq),
+                              "Mixtures": f"{fold}×",
+                              "E. coli position": pos.get(role) or "—"})
+        st.dataframe(orows, hide_index=True, width="stretch")
+    if out.get("designed"):
+        st.markdown("**Designed from this group's own alignment**")
+        drows = []
+        for i, d in enumerate(out["designed"], 1):
+            drows.append({
+                "#": i, "Forward": d["forward"]["seq"],
+                "Reverse": d["reverse"]["seq"],
+                "Mixtures": f"{d['forward']['fold']}× / "
+                            f"{d['reverse']['fold']}×",
+                "Covers": f"{d['coverage']['pct']:.1f}%",
+                "Amplicon": f"{d['coverage']['size_min']}-"
+                            f"{d['coverage']['size_max']} bp",
+                "Tells apart": f"{d['resolution']['pct']:.1f}%",
+                "On this run": "fits" if d["fit"]["ok"] else "too long"})
+        st.dataframe(drows, hide_index=True, width="stretch")
+        st.caption("Built from this group's sequences, so they fit it "
+                   "better than a pair meant for all bacteria — and they "
+                   "have been tested on nothing else.")
+    chosen = best or (out["published"][0] if out["published"] else None)
+    if chosen:
+        with st.expander("Ordering, with Illumina overhangs"):
+            ad = with_adapters(chosen["pair"]["forward"],
+                               chosen["pair"]["reverse"])
+            st.code(ad["forward"] + "\n" + ad["reverse"], language=None)
+            st.caption(ad["note"])
+    st.caption("Coverage is measured against the sequences above and "
+               "nothing else. A group is only as well represented as the "
+               "genomes NCBI holds for it.")
+    rd = Path(out["run_dir"])
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_",
+                  f"{out['group']}_{out['marker']}").strip("_")
+    hp = barcode_html(out, rd / "report.html")
+    cp = barcode_csv(out, rd / "primers.csv")
+    c1, c2 = st.columns(2)
+    c1.download_button("HTML report", hp.read_bytes(),
+                       file_name=f"{safe}.html", mime="text/html",
+                       width="stretch", key="bch")
+    c2.download_button("CSV for ordering", cp.read_bytes(),
+                       file_name=f"{safe}.csv", mime="text/csv",
+                       width="stretch", key="bcc")
+
+
 def render_mutate(out: dict) -> None:
     from primerforge.report import METHOD_LABEL
     pl = out["plasmid"]
@@ -1050,6 +1204,14 @@ def _render_assay(out: dict, fmt: str) -> None:
     d2.download_button("CSV for ordering", cp.read_bytes(),
                        file_name=f"{safe}_{fmt}.csv", mime="text/csv",
                        width="stretch", key=f"c_{fmt}")
+
+
+if out and out.get("kind") == "barcode":
+    if not out.get("ok"):
+        st.warning(out.get("reason", "nothing designed"))
+    else:
+        render_barcode(out)
+    st.stop()
 
 
 if out and out.get("kind") == "mutate":

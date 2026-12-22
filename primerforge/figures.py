@@ -407,3 +407,85 @@ def mutate_map(design: dict, edit: dict, width: int = 760) -> str:
              f'that does not match the template</text>')
     p.append("</svg>")
     return "".join(p)
+
+
+def variability_plot(ent: list, marks: list, width: int = 780,
+                     height: int = 190) -> str:
+    """How much the group varies along the marker, with the primers on it.
+
+    marks: [{'start','end','label','strand'}] in alignment columns.
+    """
+    n = max(len(ent), 1)
+    pad_l, pad_r, pad_t = 34, 14, 14
+    plot_w = width - pad_l - pad_r
+    plot_h = height - pad_t - 54
+    top = max(max(ent) if ent else 0.0, 0.25)
+
+    def x(i):
+        return pad_l + plot_w * i / n
+
+    def y(v):
+        return pad_t + plot_h * (1 - v / top)
+
+    # a running mean, because single columns are too noisy to read
+    win = max(3, n // 160)
+    smooth = []
+    run = 0.0
+    for i, v in enumerate(ent):
+        run += v
+        if i >= win:
+            run -= ent[i - win]
+        smooth.append(run / min(i + 1, win))
+    pts = " ".join(f"{x(i):.1f},{y(v):.1f}" for i, v in enumerate(smooth))
+    p = [f'<svg viewBox="0 0 {width} {height}" width="100%" role="img" '
+         f'aria-label="variability along the marker" '
+         f'style="font:11px ui-sans-serif,system-ui">']
+    p.append(f'<polyline points="{pts}" fill="none" stroke="{F_COLOR}" '
+             f'stroke-width="1.6"/>')
+    p.append(f'<line x1="{pad_l}" y1="{y(0):.1f}" x2="{width - pad_r}" '
+             f'y2="{y(0):.1f}" stroke="{MUTED}" stroke-width="1" '
+             f'opacity="0.4"/>')
+    p.append(f'<text x="4" y="{pad_t + 8}" fill="{MUTED}">varies</text>')
+    p.append(f'<text x="4" y="{y(0):.1f}" fill="{MUTED}">same</text>')
+    yy = pad_t + plot_h + 14
+    for m in marks[:8]:
+        a, b = x(m["start"]), x(m["end"] + 1)
+        col = F_COLOR if m.get("strand", "+") == "+" else R_COLOR
+        p.append(f'<rect x="{a:.1f}" y="{yy}" width="{max(b - a, 3):.1f}" '
+                 f'height="8" rx="2" fill="{col}"/>')
+        p.append(f'<text x="{(a + b) / 2:.1f}" y="{yy + 22}" fill="{MUTED}" '
+                 f'text-anchor="middle">{_e(m["label"])}</text>')
+    p.append(f'<text x="{pad_l}" y="{height - 4}" fill="{MUTED}">'
+             f'{n} alignment columns</text>')
+    p.append("</svg>")
+    return "".join(p)
+
+
+def coverage_bars(rows: list, width: int = 720) -> str:
+    """One bar per published pair: how much of the group it amplifies."""
+    rows = rows[:10]
+    bar_h, gap = 20, 10
+    pad_l, pad_r, pad_t = 150, 56, 10
+    plot_w = width - pad_l - pad_r
+    height = pad_t + len(rows) * (bar_h + gap) + 14
+    p = [f'<svg viewBox="0 0 {width} {height}" width="100%" role="img" '
+         f'aria-label="coverage of each published pair" '
+         f'style="font:11px ui-sans-serif,system-ui">']
+    y = pad_t
+    for r in rows:
+        pct = r["strict"]["pct"]
+        w = plot_w * pct / 100.0
+        fits = r["fit"]["ok"]
+        col = F_COLOR if fits else R_COLOR
+        p.append(f'<text x="{pad_l - 8}" y="{y + 14}" fill="{INK}" '
+                 f'text-anchor="end">{_e(r["pair"]["name"])}</text>')
+        p.append(f'<rect x="{pad_l}" y="{y}" width="{plot_w}" '
+                 f'height="{bar_h}" rx="3" fill="var(--box,#ececec)"/>')
+        p.append(f'<rect x="{pad_l}" y="{y}" width="{max(w, 2):.1f}" '
+                 f'height="{bar_h}" rx="3" fill="{col}"/>')
+        label = f'{pct:.0f}%' + ("" if fits else "  too long")
+        p.append(f'<text x="{pad_l + plot_w + 6}" y="{y + 14}" '
+                 f'fill="{MUTED}">{_e(label)}</text>')
+        y += bar_h + gap
+    p.append("</svg>")
+    return "".join(p)

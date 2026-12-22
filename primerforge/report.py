@@ -890,3 +890,155 @@ def mutate_csv(out: dict, path: Path, method: str | None = None) -> Path:
         wr.writeheader()
         wr.writerows(rows)
     return path
+
+
+# ==========================================================================
+# Metabarcoding
+# ==========================================================================
+def _pct(x) -> str:
+    return f"{x:.1f}%" if isinstance(x, (int, float)) else "-"
+
+
+def barcode_html(out: dict, path: Path) -> Path:
+    from .figures import coverage_bars
+    e = html.escape
+    mi = out["marker_info"]
+    p = []
+    A = p.append
+    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      f"<title>PrimerForge metabarcoding</title><style>{CSS}</style>"
+      f"</head><body>")
+    A(f"<h1>{e(out['group'])} &middot; {e(mi['name'])}</h1>")
+    A(f"<p class=meta>{e(out['source'])} &middot; measured for "
+      f"{e(out['platform'])}</p>")
+    A(f"<p class=meta>{e(mi['note'])}</p>")
+    for n in out.get("notes", []):
+        A(f"<div class=adj>{e(n)}</div>")
+    best = out.get("best")
+    if best:
+        A(f"<p><b>{e(best['pair']['name'])}</b> covers "
+          f"{_pct(best['strict']['pct'])} of this group and tells "
+          f"{_pct(best['resolution']['pct'])} of its sequences apart"
+          + ("." if best["fit"]["ok"]
+             else ", but does not fit the run.") + "</p>")
+    A("<h2>Published pairs on this group</h2>")
+    A(coverage_bars(out["published"]))
+    A("<table><tr><th>Pair</th><th>Region</th><th>Covers</th>"
+      "<th>Relaxed</th><th>Amplicon</th><th>Tells apart</th>"
+      "<th>On this run</th><th>From</th></tr>")
+    for r in out["published"]:
+        pr, st = r["pair"], r["strict"]
+        size = (f"{st['size_min']}-{st['size_max']} bp"
+                if st["size_min"] else "-")
+        fit = "fits" if r["fit"]["ok"] else "; ".join(r["fit"]["notes"])
+        A(f"<tr><td>{e(pr['name'])}</td><td>{e(pr['region'])}</td>"
+          f"<td>{_pct(st['pct'])}</td><td>{_pct(r['relaxed']['pct'])}</td>"
+          f"<td>{e(size)}</td><td>{_pct(r['resolution']['pct'])}</td>"
+          f"<td>{e(fit)}</td><td class=meta>{e(pr['source'])}</td></tr>")
+    A("</table>")
+    A("<p class=meta>Covers: the share of this group's sequences the pair "
+      "amplifies with no mismatch in the last five bases and at most three "
+      "anywhere. Relaxed allows one mismatch near the 3' end and four in "
+      "all, which some polymerases tolerate. Tells apart: the share of "
+      "sequences whose amplicon differs from every other, which is the "
+      "ceiling on what the sequencing can resolve.</p>")
+    for r in out["published"]:
+        if r["strict"]["genera_lost"]:
+            A(f"<div class=adj>{e(r['pair']['name'])} misses these genera "
+              f"outright: {e(', '.join(r['strict']['genera_lost']))}</div>")
+    A("<h2>The oligos</h2>")
+    A("<table><tr><th>Pair</th><th>Primer</th><th>Sequence (5'&rarr;3')</th>"
+      "<th>nt</th><th>Mixtures</th></tr>")
+    for r in out["published"]:
+        pr = r["pair"]
+        pos = r.get("ecoli") or {}
+        for role, name, seq, f in (("forward", pr["fname"], pr["forward"],
+                                    pr["fold"][0]),
+                                   ("reverse", pr["rname"], pr["reverse"],
+                                    pr["fold"][1])):
+            at = pos.get(role)
+            A(f"<tr><td>{e(pr['name'])}</td><td>{e(name)}"
+              + (f" <span class=meta>E. coli {at}</span>" if at else "")
+              + f"</td><td class=seq>{e(seq)}</td><td>{len(seq)}</td>"
+              f"<td>{f}&times;</td></tr>")
+    A("</table>")
+    if out.get("designed"):
+        A("<h2>Designed from this group</h2>")
+        A("<table><tr><th>#</th><th>Forward</th><th>Reverse</th>"
+          "<th>Covers</th><th>Amplicon</th><th>Tells apart</th>"
+          "<th>On this run</th></tr>")
+        for i, d in enumerate(out["designed"], 1):
+            f, r2, cov = d["forward"], d["reverse"], d["coverage"]
+            A(f"<tr><td>{i}</td>"
+              f"<td class=seq>{e(f['seq'])}<br>"
+              f"<span class=meta>{f['fold']}&times;, Tm {f['tm']} &deg;C"
+              f"</span></td>"
+              f"<td class=seq>{e(r2['seq'])}<br>"
+              f"<span class=meta>{r2['fold']}&times;, Tm {r2['tm']} &deg;C"
+              f"</span></td>"
+              f"<td>{_pct(cov['pct'])}</td>"
+              f"<td>{cov['size_min']}-{cov['size_max']} bp</td>"
+              f"<td>{_pct(d['resolution']['pct'])}</td>"
+              f"<td>{'fits' if d['fit']['ok'] else 'too long'}</td></tr>")
+        A("</table>")
+        A("<p class=meta>These were built from the alignment of this "
+          "group's own sequences, so they fit it better than a pair meant "
+          "for all bacteria; equally, they have been tested on nothing "
+          "else, and will miss anything outside the group.</p>")
+    A("<h2>Ordering</h2>")
+    chosen = best or (out["published"][0] if out["published"] else None)
+    if chosen:
+        from .barcode import with_adapters
+        ad = with_adapters(chosen["pair"]["forward"],
+                           chosen["pair"]["reverse"])
+        A(f"<p class=meta>{e(chosen['pair']['name'])} with Illumina's "
+          "two-step overhangs:</p>")
+        A(f"<pre class=seq>{e(ad['forward'])}\n{e(ad['reverse'])}</pre>")
+        A(f"<p class=meta>{e(ad['note'])}</p>")
+    A("<p class=meta>Coverage here is measured against the sequences "
+      "listed above and nothing else. A group is only as well represented "
+      "as the genomes NCBI holds for it, and the uncultured majority is "
+      "not in them at all.</p>")
+    A("</body></html>")
+    path.write_text("".join(p))
+    return path
+
+
+def barcode_csv(out: dict, path: Path) -> Path:
+    rows = []
+    for r in out["published"]:
+        pr, st = r["pair"], r["strict"]
+        for role, name, seq in (("forward", pr["fname"], pr["forward"]),
+                                ("reverse", pr["rname"], pr["reverse"])):
+            rows.append({
+                "pair": pr["name"], "primer": name, "sequence": seq,
+                "role": role, "length_nt": len(seq),
+                "mixtures": pr["fold"][0 if role == "forward" else 1],
+                "marker": pr["marker"], "region": pr["region"],
+                "source": pr["source"],
+                "covers_pct": st["pct"], "relaxed_pct": r["relaxed"]["pct"],
+                "amplicon_min": st["size_min"], "amplicon_max": st["size_max"],
+                "distinct_pct": r["resolution"]["pct"],
+                "fits_run": r["fit"]["ok"],
+                "origin": "published"})
+    for i, d in enumerate(out.get("designed", []), 1):
+        for role, side in (("forward", d["forward"]),
+                           ("reverse", d["reverse"])):
+            rows.append({
+                "pair": f"designed-{i}", "primer": f"designed-{i}-"
+                + ("F" if role == "forward" else "R"),
+                "sequence": side["seq"], "role": role,
+                "length_nt": len(side["seq"]), "mixtures": side["fold"],
+                "marker": out["marker"], "region": "", "source": "this run",
+                "covers_pct": d["coverage"]["pct"], "relaxed_pct": "",
+                "amplicon_min": d["coverage"]["size_min"],
+                "amplicon_max": d["coverage"]["size_max"],
+                "distinct_pct": d["resolution"]["pct"],
+                "fits_run": d["fit"]["ok"], "origin": "designed here"})
+    with open(path, "w", newline="") as fh:
+        wr = csv.DictWriter(fh, fieldnames=list(rows[0]) if rows
+                            else ["pair"])
+        wr.writeheader()
+        wr.writerows(rows)
+    return path

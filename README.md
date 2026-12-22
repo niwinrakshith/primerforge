@@ -41,6 +41,9 @@ Then type what you want, for example:
 - `qpcr primers for Enterobacteriaceae panel - blandm, blakpc, oxa-48like, ctx-m`
 - `RT-qPCR for human GAPDH` — mRNA, across an exon junction
 - `qPCR for mouse Il6 mRNA, SYBR green`
+- `16S metabarcoding of soil bacteria, MiSeq 2x300` — one pair for a whole group
+- `how well does 515F/806R cover Bifidobacterium`
+- `universal primers for insects, COI`
 - `site-directed mutagenesis S450L in my plasmid` — then upload it
 - `insert a FLAG tag after residue 5`
 - `delete residues 100-120 from my construct`
@@ -175,6 +178,53 @@ zebrafish, CHO ...).
 
 **SYBR Green** is a third assay type alongside qPCR-with-probe and
 conventional PCR: qPCR-sized products, no probe.
+
+## Metabarcoding and universal primers
+
+One primer pair for a whole group rather than one organism. Name the
+group and the marker is chosen for you — 16S for bacteria and archaea,
+ITS for fungi, COI for animals, 18S for eukaryotes and plankton, rbcL,
+matK or trnL for plants — or name the marker yourself.
+
+**The published pairs are measured, not quoted.** Fifteen of them are
+catalogued with their source, from 27F/1492R to the Earth Microbiome
+Project's 515F/806R, Stoeck's eukaryote V4 pair, White's ITS primers and
+Leray's COI window. Each is then run against a real set of sequences for
+the group you named — pulled from NCBI genomes, or from a FASTA you
+upload (a SILVA, UNITE or BOLD export) — and reported on four counts:
+
+- **coverage**, the share of the group it amplifies with no mismatch in
+  the last five bases and at most three anywhere, plus a relaxed figure
+  allowing one mismatch near the 3' end;
+- **which genera it misses outright**, because a pair at 97% overall can
+  still have a blind spot that matters to you;
+- **resolution**, the share of sequences whose amplicon differs from
+  every other — the ceiling on what the sequencing can tell apart,
+  however deep you go;
+- **whether it fits the run**, since two 300-base reads cover 600 bases
+  and need about 20 of overlap to be merged at all.
+
+16S primers are reported in E. coli numbering, as their names use. The
+reference is read out of the E. coli K-12 genome rather than written
+into the code, so 515F really is checked against position 515.
+
+**A pair is also designed from the group's own alignment.** Conserved
+anchors are found either side of a variable stretch, with IUPAC bases
+where the group genuinely varies, and the 3'-most base of every primer
+has to be all but invariant. Each candidate is then measured exactly the
+way the published ones are. On *Lactobacillaceae* this rediscovers 27F
+(with a Y where Lane has an M, which is what that family's sequences
+actually say); on a set of fungal ITS sequences it rediscovers ITS3 and
+ITS4.
+
+The oligos come out with Illumina's two-step overhangs ready to order,
+and heterogeneity spacers if you ask: an amplicon library is the same
+base at every position early in the run, which the instrument cannot
+focus on, and staggering the start fixes it.
+
+Inosine is handled as the single base it is. jgHCO2198 carries three of
+them; counted as N they would make it a 2048-fold mixture rather than
+one oligo.
 
 ## Site-directed mutagenesis
 
@@ -443,6 +493,16 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
   protein folds or the host tolerates it.
 - Specificity aiming needs the relatives' genomes to contain the gene. If a
   relative is absent from NCBI, it is not checked.
+- Metabarcoding coverage is only ever measured against the sequences
+  tested. NCBI genomes are a biased sample of any group — the uncultured
+  majority is not in them at all — so a figure here is a floor for what
+  is known, not an estimate for what is out there. For a real survey,
+  measure against SILVA, UNITE or BOLD by uploading them.
+- Whole-genome assemblies rarely annotate ITS, so for fungi the FASTA
+  route is usually the only one. The tool says so rather than reporting
+  a number from two fragments.
+- A designed pair has been tested on the group it came from and nothing
+  else. It will miss whatever sits outside that group.
 - Mutagenesis is checked against the sequence you upload, not against the
   genome it will live in. The primers are confirmed to bind one place in
   that plasmid.
@@ -475,7 +535,7 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
 python3 -m pytest tests -q
 ```
 
-328 tests, offline: no network, no BLAST. They cover the adaptive rules, the
+374 tests, offline: no network, no BLAST. They cover the adaptive rules, the
 3'-end binding rule, gene lookup, prompt parsing and the figures, including
 regressions for every bug found during the build.
 
@@ -497,6 +557,7 @@ primerforge/cloning.py     cloning tails, construct simulation, frame checks
 primerforge/sequencing.py  Sanger read model, primer walks, coverage
 primerforge/snp.py         variants, ARMS primers, allele-specific probes
 primerforge/mutate.py      edits, mutagenic primers, the plasmid that results
+primerforge/barcode.py     markers, published pairs, coverage, resolution
 primerforge/conserved.py   automatic region search
 primerforge/design.py      Primer3 wrapper, probe post-checks
 primerforge/ispcr.py       BLAST in-silico PCR, scoring
@@ -514,6 +575,15 @@ reports/                   HTML and CSV output
 | Test | Expected | Result |
 |---|---|---|
 | *C. jejuni* `hipO`, qPCR | specific | 5/5 targets, clean against 6 relatives |
+| Every catalogued 16S primer, against the real E. coli 16S gene | land where their names say | **all six pairs land exactly where E. coli numbering puts them** (27F at 8-27, 515F at 515, 806R ending at 806, 1492R at 1492) |
+| Folmer and Leray amplicons, measured on real insect COI | 658 bp and 313 bp between the primers | **658 and 313 exactly**, from 709 bp and 365 bp amplicons less their primers |
+| 515F/806R across 30 diverse bacteria | high, with known gaps | 96.7%, **missing *Propionibacterium*** — the documented Actinobacteria gap in the EMP pair |
+| 967F/1046R (V6) on *Bifidobacterium* | known to fail on Actinobacteria | **6.7%** — it is unusable there, and says so |
+| Folmer vs Leray across *Diptera* | Leray was made because Folmer misses | Folmer **50%** strict (60% relaxed), Leray **70%** — the reason the degenerate version exists |
+| 16S resolution on *Bifidobacterium* | V4 cannot separate the species | V4 **46.7%** distinct against 86.7% for near-full-length |
+| Primers designed on *Lactobacillaceae* | should find the known anchors | rediscovered **27F**, with a Y where Lane has an M, which is what that family's sequences say |
+| Primers designed on fungal ITS sequences | should find the known anchors | rediscovered **ITS3 and ITS4** |
+| ITS pulled from fungal genome annotation | refuse rather than guess | refused: the fragments found were 139-151 bp, not a 500-600 bp ITS, so it asks for a UNITE export instead |
 | **Agilent's own control primers** (pWhitescript TAA→CAA) run through this code | accepted, mutant correct | accepted; the simulated product carries CAA at residue 9, as the kit intends |
 | Our design for that same change | should look like theirs | 31 nt against their 34, same region, same mismatch, Agilent Tm **79.0 °C against their 80.4** — both above the 78 °C rule |
 | GFP T64S, FLAG insertion, 11-residue deletion, truncation, 6-base insertion, 21-base deletion | the circle must equal the plasmid asked for | all seven **close to exactly the intended plasmid**, base for base |
@@ -635,3 +705,9 @@ Worth knowing, because each would have produced quietly wrong output:
    insertions**, which understated the Tm of a deletion primer by about
    18 °C. Only inserted bases are in the primer but absent from the
    template.
+16. **Inosine was written as N in jgHCO2198**, which made a single oligo
+   look like a 2048-fold mixture. Inosine pairs with all four bases but
+   is one base on one oligo.
+17. **ITS pulled from genome annotation gave 139 bp fragments** and the
+   coverage of every ITS pair was duly reported as 0%. A length check
+   now refuses the set and asks for a UNITE export.

@@ -13,6 +13,10 @@ Examples
   python run.py --clone --insert gene.fa --vector pET-28a.gb --tag His
   python run.py --clone --target "Klebsiella pneumoniae" --gene rcsA \
                 --vector pET-28a.gb --method gibson --tag-position c
+  python run.py --barcode bacteria
+  python run.py --barcode fungi --marker ITS --platform miseq-2x250
+  python run.py --barcode Diptera --pair Folmer
+  python run.py --barcode "my group" --fasta refs.fasta
   python run.py --mutate "S450L" --plasmid my.gb --feature rpoB
   python run.py --mutate "insert FLAG after residue 5" --plasmid my.gb
   python run.py --mutate "delete residues 100-120" --plasmid my.gb --layout quikchange
@@ -59,6 +63,23 @@ def main(argv=None) -> int:
                          "miss strains (auto), never, or always try")
     ap.add_argument("--gene-choice",
                     help="when --gene matches several genes, which one")
+    ap.add_argument("--barcode",
+                    help="the group to cover with one primer pair: "
+                         "bacteria, fungi, insects, Enterobacteriaceae ...")
+    ap.add_argument("--marker", choices=["16S", "23S", "18S", "ITS", "COI",
+                                         "rbcL", "matK", "trnL"],
+                    help="which marker (default: whichever suits the group)")
+    ap.add_argument("--platform", default="miseq-2x300",
+                    choices=["miseq-2x300", "miseq-2x250", "novaseq-2x250",
+                             "nextseq-2x150", "iseq-2x150", "pacbio",
+                             "nanopore", "sanger"],
+                    help="what it will be sequenced on")
+    ap.add_argument("--pair", help="one published pair to look at first "
+                                   "(515F/806R, Folmer, ITS1F ...)")
+    ap.add_argument("--fasta", type=Path,
+                    help="your own reference sequences, instead of NCBI's")
+    ap.add_argument("--no-design", action="store_true",
+                    help="only assess published pairs, design nothing")
     ap.add_argument("--mutate",
                     help="a change to make: 'S450L', 'c.742G>A', "
                          "'insert FLAG after residue 5', "
@@ -145,7 +166,18 @@ def main(argv=None) -> int:
                   extra_nontargets=list(a.also_exclude),
                   max_sets=a.sets, cache=Path(a.cache),
                   rt=a.rt, variant=a.variant)
-    if a.mutate:
+    if a.barcode:
+        req.barcode = True
+        req.group = a.barcode
+        req.marker = a.marker
+        req.platform = a.platform
+        req.barcode_pair = a.pair
+        req.design_new = not a.no_design
+        req.rt = False
+        req.target = req.target or a.barcode
+        if a.fasta:
+            req.barcode_fasta = a.fasta.read_text()
+    elif a.mutate:
         if not a.plasmid:
             print("Error: --mutate needs --plasmid (the sequence to change)",
                   file=sys.stderr)
@@ -208,6 +240,47 @@ def main(argv=None) -> int:
         for c in out.get("candidates", []):
             print(f"  {c['key']!r:32} {c['product']}  ({c['length']} bp)")
         return 3
+    if out.get("kind") == "barcode":
+        from primerforge.report import barcode_csv, barcode_html
+        if not out.get("ok"):
+            print(f"\n{out.get('reason')}")
+            return 1
+        outdir = Path(a.out)
+        outdir.mkdir(parents=True, exist_ok=True)
+        import re as _re
+        mi = out["marker_info"]
+        print(f"\n{out['group']} · {mi['name']} · {out['n_sequences']} "
+              f"sequences · {out['platform']}")
+        print(f"\n  {'pair':24} {'covers':>7} {'amplicon':>12} "
+              f"{'distinct':>9}  run")
+        for r in out["published"]:
+            st = r["strict"]
+            size = (f"{st['size_min']}-{st['size_max']}"
+                    if st["size_min"] else "-")
+            print(f"  {r['pair']['name']:24} {st['pct']:6.1f}% "
+                  f"{size:>12} {r['resolution']['pct']:8.1f}%  "
+                  + ("fits" if r["fit"]["ok"] else "too long"))
+        for r in out["published"]:
+            if r["strict"]["genera_lost"]:
+                print(f"  ! {r['pair']['name']} misses "
+                      + ", ".join(r["strict"]["genera_lost"]))
+        if out.get("designed"):
+            print("\n  designed from this group:")
+            for i, d in enumerate(out["designed"], 1):
+                print(f"   {i}. F {d['forward']['seq']:28} "
+                      f"R {d['reverse']['seq']:28} "
+                      f"{d['coverage']['pct']:.1f}% "
+                      f"{d['coverage']['size_min']}-"
+                      f"{d['coverage']['size_max']} bp "
+                      f"{d['resolution']['pct']:.1f}% distinct")
+        for n_ in out.get("notes", []):
+            print(f"  - {n_}")
+        safe = _re.sub(r"[^A-Za-z0-9._-]+", "_",
+                       f"{out['group']}_{out['marker']}").strip("_")
+        rpt = barcode_html(out, outdir / f"{safe}_barcode.html")
+        csvp = barcode_csv(out, outdir / f"{safe}_barcode.csv")
+        print(f"\nHTML report: {rpt}\nCSV (for ordering): {csvp}")
+        return 0
     if out.get("kind") == "mutate":
         from primerforge.report import (METHOD_LABEL, mutate_csv,
                                         mutate_html)
