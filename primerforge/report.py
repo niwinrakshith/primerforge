@@ -764,3 +764,129 @@ def snp_csv(out: dict, path: Path, fmt: str | None = None) -> Path:
         wr.writeheader()
         wr.writerows(rows)
     return path
+
+
+# ==========================================================================
+# Site-directed mutagenesis
+# ==========================================================================
+METHOD_LABEL = {"q5": "back-to-back primers (NEB Q5 style)",
+                "quikchange": "overlapping primers (QuikChange style)"}
+
+
+def _strip(before: str, after: str, pos: int, size: int, pad: int = 21) -> str:
+    """The sequence either side of the edit, before and after."""
+    e = html.escape
+    a0 = max(0, pos - pad)
+    b_before = before[a0:pos]
+    b_after = before[pos + size:pos + size + pad]
+    mid_old = before[pos:pos + size]
+    grown = len(after) - len(before)
+    mid_new = after[pos:pos + size + grown]
+    return (f"<pre class=strip>wild type {e(b_before)}"
+            f"<b class=old>{e(mid_old) or '-'}</b>{e(b_after)}\n"
+            f"mutant    {e(b_before)}"
+            f"<b class=new>{e(mid_new) or '-'}</b>{e(b_after)}</pre>")
+
+
+def mutate_html(out: dict, path: Path, which: int = 0,
+                method: str | None = None) -> Path:
+    from .figures import mutate_map
+    e = html.escape
+    r = out["results"][which]
+    method = method or r["recommended"]
+    d = r["by_method"][method]
+    pl = out["plasmid"]
+    p = []
+    A = p.append
+    A(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+      f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+      f"<title>PrimerForge mutagenesis</title><style>{CSS}"
+      ".strip{font:12px ui-monospace,monospace;background:#f6f6f6;"
+      "padding:10px;border-radius:6px;overflow-x:auto}"
+      ".old{color:#b3261e}.new{color:#146c2e}</style></head><body>")
+    A(f"<h1>{e(r['label'])}</h1>")
+    A(f"<p class=meta>{e(pl['name'])} &middot; {pl['length']} bp &middot; "
+      f"{'circular' if pl['circular'] else 'linear'}"
+      + (f" &middot; {e(pl['cds'])}, {pl['residues']} residues"
+         if pl.get("cds") else "")
+      + f" &middot; {e(METHOD_LABEL[method])}</p>")
+    for n in out.get("notes", []):
+        A(f"<div class=adj>{e(n)}</div>")
+    A(mutate_map(d, r["edit"]))
+    A("<table><tr><th>Primer</th><th>Sequence (5'&rarr;3')</th>"
+      "<th>Length</th><th>Tm</th><th>GC</th><th>Notes</th></tr>")
+    for o in d["oligos"]:
+        note = []
+        if o["tail"]:
+            note.append(f"5' {len(o['tail'])} bases carry the change")
+        note += o["warnings"]
+        A(f"<tr><td>{e(o['name'])}</td><td class=seq>{e(o['seq'])}</td>"
+          f"<td>{o['length']} nt</td><td>{o['tm']} &deg;C</td>"
+          f"<td>{o['gc']}%</td><td class=meta>{e('; '.join(note))}</td></tr>")
+    A("</table>")
+    A(f"<p class=meta>{e(d['layout'])}</p>")
+    chk = d["check"]
+    prot = chk.get("protein") or {}
+    A("<h2>What comes out</h2>")
+    A(f"<p>The product is {chk.get('product_len', 0)} bp"
+      + (", and closing it gives exactly the plasmid asked for."
+         if chk.get("same_molecule") else ".") + "</p>")
+    if prot.get("before"):
+        A(f"<p class=meta>protein: {prot['length_before']} residues "
+          f"&rarr; {prot['length_after']}</p>")
+    for n in chk.get("notes", []):
+        A(f"<p class=meta>{e(n)}</p>")
+    for n in chk.get("problems", []):
+        A(f"<div class=adj><b>{e(n)}</b></div>")
+    A("<h2>Screening the colonies</h2><ul>")
+    dg = d.get("digest", {})
+    if dg.get("gained") or dg.get("lost"):
+        for row in dg.get("gained", [])[:6]:
+            A(f"<li>{e(row['enzyme'])}: {row['before']} site(s) before, "
+              f"{row['after']} after &mdash; gained</li>")
+        for row in dg.get("lost", [])[:6]:
+            A(f"<li>{e(row['enzyme'])}: {row['before']} site(s) before, "
+              f"{row['after']} after &mdash; lost</li>")
+    else:
+        A("<li>no enzyme in the table changes its cutting, so screen by "
+          "sequencing or colony PCR</li>")
+    for sopt in d.get("screen", [])[:4]:
+        A(f"<li>a silent {e(sopt['from'])}&gt;{e(sopt['to'])} at codon "
+          f"{sopt['codon']} would add a unique {e(sopt['enzyme'])} site, "
+          f"{sopt['extra_bases']} extra base change(s), without touching "
+          "the protein</li>")
+    A("</ul>")
+    A("<h2>At the bench</h2><ol>")
+    for step in d.get("protocol", []):
+        A(f"<li>{e(step)}</li>")
+    A("</ol>")
+    other = [m for m in r["by_method"] if m != method
+             and r["by_method"][m].get("ok")]
+    if other:
+        A("<p class=meta>The other layout was designed too: "
+          + ", ".join(e(METHOD_LABEL[m]) for m in other) + ".</p>")
+    A("</body></html>")
+    path.write_text("".join(p))
+    return path
+
+
+def mutate_csv(out: dict, path: Path, method: str | None = None) -> Path:
+    rows = []
+    for r in out["results"]:
+        m = method or r["recommended"]
+        d = r["by_method"].get(m) or {}
+        if not d.get("ok"):
+            continue
+        for o in d["oligos"]:
+            rows.append({
+                "name": o["name"], "sequence": o["seq"],
+                "length_nt": o["length"], "tm_C": o["tm"], "gc_pct": o["gc"],
+                "role": o["role"], "change": r["label"], "method": m,
+                "tail_nt": len(o["tail"]),
+                "notes": "; ".join(o["warnings"])})
+    with open(path, "w", newline="") as fh:
+        wr = csv.DictWriter(fh, fieldnames=list(rows[0]) if rows
+                            else ["name"])
+        wr.writeheader()
+        wr.writerows(rows)
+    return path

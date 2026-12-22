@@ -64,6 +64,11 @@ class Request:
     snp_spec: str | None = None       # rs1801133, "rpoB S450L", "412 C>T"
     snp_sequence: str | None = None   # pasted sequence, variant as [C/T]
     snp_format: str = "auto"          # auto | tetra | simple | qpcr
+    mutate: bool = False              # site-directed mutagenesis
+    mutate_spec: str | None = None    # S450L, insert FLAG after 5, ...
+    mutate_method: str = "auto"       # auto | q5 | quikchange
+    mutate_feature: str | None = None  # which CDS the residue numbers mean
+    host: str | None = None           # codon usage for a new residue
     control_size: int = 450           # tetra-primer outer product
     workdir: Path = Path("runs")
     cache: Path = Path("cache/genomes")
@@ -338,6 +343,8 @@ def _slim(meta):
 
 
 def run(req: Request, progress=None) -> dict:
+    if req.mutate:
+        return run_mutate(req, progress)
     if req.snp:
         return run_snp(req, progress)
     if req.walk:
@@ -1599,3 +1606,89 @@ def _snp_survey(v, assays: dict, req, say) -> dict:
         if a.get("ok"):
             res[fmt] = snp.strain_survey(a["variant"], a, genomes)
     return res
+
+
+# ==========================================================================
+# Site-directed mutagenesis
+# ==========================================================================
+def run_mutate(req, progress=None) -> dict:
+    """Primers that make a change to a plasmid the user uploaded."""
+    from . import mutate as mu
+    from .plasmid import read_plasmid
+    say = progress or (lambda *_: None)
+    t0 = time.time()
+    run_dir = Path(req.workdir) / time.strftime("%Y%m%d-%H%M%S")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    out = {"ok": False, "kind": "mutate", "mode": "site-directed mutagenesis",
+           "run_dir": str(run_dir), "notes": []}
+    text = req.plasmid_text or req.vector_text or req.snp_sequence
+    if not text or not text.strip():
+        return {**out, "reason": "upload the plasmid or sequence to change"}
+    try:
+        p = read_plasmid(text)
+    except Exception as e:                                    # noqa: BLE001
+        return {**out, "reason": f"could not read that file: {str(e)[:120]}"}
+    host = mu.host_key(req.host or req.target)
+    try:
+        if p.get("features"):
+            t = mu.target_from_plasmid(p, req.mutate_feature)
+        else:
+            t = mu.target_from_sequence(p["seq"], p.get("circular", True),
+                                        p.get("name", "sequence"))
+        if not t.has_cds and p.get("features") and not req.mutate_feature:
+            found = mu.target_from_sequence(p["seq"],
+                                            p.get("circular", True),
+                                            p.get("name", "sequence"))
+            if found.has_cds:
+                t.cds_start, t.cds_end = found.cds_start, found.cds_end
+                t.cds_strand, t.cds_label = found.cds_strand, found.cds_label
+                out["notes"].append(
+                    f"the file annotates no coding sequence, so "
+                    f"{found.cds_label} was used for residue numbers")
+        edits = mu.resolve_edit(req.mutate_spec or "", t, host, say=say)
+    except mu.EditError as e:
+        return {**out, "reason": str(e),
+                "plasmid": {"name": p.get("name"), "length": len(p["seq"]),
+                            "circular": p.get("circular", True)}}
+    say(f"{p.get('name')}: {len(p['seq'])} bp"
+        + (f", {t.cds_label} ({len(t.protein())} aa)" if t.has_cds else ""))
+    method = req.mutate_method if req.mutate_method in mu.METHODS else "q5"
+    got = mu.design(t, edits, method, host, say=say)
+    out.update({
+        "ok": got["ok"],
+        "organism": req.target or "",
+        "host": host,
+        "asked": req.mutate_method,
+        "plasmid": {"name": p.get("name"), "length": len(t.seq),
+                    "circular": t.circular, "cds": t.cds_label,
+                    "residues": len(t.protein()) if t.has_cds else 0},
+        "results": [_mut_row(r) for r in got["results"]],
+        "seconds": round(time.time() - t0)})
+    for r in got["results"]:
+        out["notes"] += r["edit"].get("notes", [])
+    if not got["ok"]:
+        out["reason"] = "; ".join(
+            d.get("reason", "") for r in got["results"]
+            for d in r["by_method"].values() if not d.get("ok"))
+    say(f"done in {out['seconds']}s")
+    try:
+        (run_dir / "result.json").write_text(json.dumps(out, default=str))
+    except Exception:                                         # noqa: BLE001
+        pass
+    return out
+
+
+def _mut_row(r: dict) -> dict:
+    """One edit, as plain data: the primers stay as dicts, not objects."""
+    by = {}
+    for m, d in r["by_method"].items():
+        if not d.get("ok"):
+            by[m] = {"ok": False, "reason": d.get("reason", "")}
+            continue
+        keep = {k: v for k, v in d.items() if k != "primers"}
+        chk = dict(keep.get("check", {}))
+        chk.pop("mutant", None)
+        keep["check"] = chk
+        by[m] = keep
+    return {"label": r["label"], "edit": r["edit"], "by_method": by,
+            "recommended": r["recommended"]}

@@ -41,6 +41,9 @@ Then type what you want, for example:
 - `qpcr primers for Enterobacteriaceae panel - blandm, blakpc, oxa-48like, ctx-m`
 - `RT-qPCR for human GAPDH` — mRNA, across an exon junction
 - `qPCR for mouse Il6 mRNA, SYBR green`
+- `site-directed mutagenesis S450L in my plasmid` — then upload it
+- `insert a FLAG tag after residue 5`
+- `delete residues 100-120 from my construct`
 - `ARMS primers for rs1801133` — SNP genotyping, allele-specific primers
 - `detect rpoB S450L in M. tuberculosis` — a resistance mutation
 - `genotype Factor V Leiden, two tubes`
@@ -172,6 +175,60 @@ zebrafish, CHO ...).
 
 **SYBR Green** is a third assay type alongside qPCR-with-probe and
 conventional PCR: qPCR-sized products, no probe.
+
+## Site-directed mutagenesis
+
+Making a change, rather than detecting one. Upload the plasmid, say what
+you want changed, and get the primers plus the plasmid you will end up
+with. The change can be a residue (`S450L`, `Ser450Leu`), a base
+(`c.742G>A`), an insertion (`insert FLAG after residue 5`,
+`insert GGSGGS after residue 20`), a deletion (`delete residues 100-120`,
+`delete bases 300-320`), a truncation (`truncate at 250`) or an alanine
+scan across a short stretch.
+
+Two primer layouts are built, and whichever checks out is shown first:
+
+- **Back-to-back** (NEB Q5 style). The primers do not overlap, their 5'
+  ends meet, and the whole plasmid amplifies exponentially. NEB ask for at
+  least 10 template-matching bases at each 3' end; a substitution of up to
+  six bases sits inside the forward primer, anything longer rides on its
+  5' end, an insertion past six bases is split over both 5' ends (up to
+  about 100 bases in all), and a deletion is made with two ordinary
+  primers that flank what is going. Annealing is Tm + 3, as NEB advise.
+- **Overlapping** (Agilent QuikChange style). Both primers carry the
+  change and anneal to the same stretch: 25-45 bases, the change in the
+  middle with 10-15 correct bases either side, and Tm ≥ 78 °C by
+  Agilent's own formula, `Tm = 81.5 + 0.41(%GC) - 675/N - %mismatch`. For
+  an insertion, N leaves out the inserted bases, because those are in the
+  primer but not in the template; for a deletion it does not, because
+  that primer is template sequence throughout.
+
+**Nothing is designed on trust.** The new codon is picked for the host
+(*E. coli*, human or yeast codon usage) and, among equals, for the fewest
+base changes, so the trace is easy to read. Then the design is carried
+out in silico: the product is amplified from the real template,
+circularised, and compared base for base with the plasmid that was asked
+for. The protein is translated before and after, so a frame shift, a lost
+residue or an unintended stop cannot slip through — and the natural stop
+at the end of the gene is not mistaken for a new one when an in-frame
+insertion moves it along.
+
+Before anything is built, the residue is checked against the real
+sequence. Ask for `E104K` in TEM-1 and you are told residue 104 is S and
+that the glutamates are at 102 and 108 — the β-lactamase Ambler
+numbering is not the sequential one — and nothing is designed, because
+changing the wrong codon is worse than changing none.
+
+**Screening the colonies.** Every enzyme in the table is tried on the
+plasmid before and after, and any that gains or loses a site is reported,
+so a single digest can tell the clones apart. When nothing changes, silent
+codon changes beside the edit are searched for one that would create a
+unique site without touching the protein.
+
+A FASTA upload carries no annotation, so the reading frames are found and
+the longest is used for counting residues. The bench steps come with the
+design: cycling, the DpnI digest that destroys the template, the KLD step
+that closes the circle for the back-to-back layout, and what to sequence.
 
 ## SNP genotyping (ARMS)
 
@@ -386,6 +443,16 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
   protein folds or the host tolerates it.
 - Specificity aiming needs the relatives' genomes to contain the gene. If a
   relative is absent from NCBI, it is not checked.
+- Mutagenesis is checked against the sequence you upload, not against the
+  genome it will live in. The primers are confirmed to bind one place in
+  that plasmid.
+- A single reaction carries one edit. Several changes far apart need
+  several rounds, each sequenced before the next.
+- Codon usage tables are the common ones for *E. coli*, human and yeast.
+  Another host gets the *E. coli* table, which is usually fine for a
+  single residue and is not a codon-optimisation tool.
+- An insertion is capped at about 100 bases, which is what oligo
+  synthesis bears. Anything larger belongs in a cloning step.
 - SNP genotyping is not checked against the human genome: it is too large to
   download here, so for a human variant the uniqueness check covers the gene
   only. Run the outer primers through NCBI Primer-BLAST before ordering.
@@ -408,7 +475,7 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
 python3 -m pytest tests -q
 ```
 
-265 tests, offline: no network, no BLAST. They cover the adaptive rules, the
+328 tests, offline: no network, no BLAST. They cover the adaptive rules, the
 3'-end binding rule, gene lookup, prompt parsing and the figures, including
 regressions for every bug found during the build.
 
@@ -429,6 +496,7 @@ primerforge/enzymes.py     restriction enzymes, cut geometry, clamp sizes
 primerforge/cloning.py     cloning tails, construct simulation, frame checks
 primerforge/sequencing.py  Sanger read model, primer walks, coverage
 primerforge/snp.py         variants, ARMS primers, allele-specific probes
+primerforge/mutate.py      edits, mutagenic primers, the plasmid that results
 primerforge/conserved.py   automatic region search
 primerforge/design.py      Primer3 wrapper, probe post-checks
 primerforge/ispcr.py       BLAST in-silico PCR, scoring
@@ -446,6 +514,13 @@ reports/                   HTML and CSV output
 | Test | Expected | Result |
 |---|---|---|
 | *C. jejuni* `hipO`, qPCR | specific | 5/5 targets, clean against 6 relatives |
+| **Agilent's own control primers** (pWhitescript TAA→CAA) run through this code | accepted, mutant correct | accepted; the simulated product carries CAA at residue 9, as the kit intends |
+| Our design for that same change | should look like theirs | 31 nt against their 34, same region, same mismatch, Agilent Tm **79.0 °C against their 80.4** — both above the 78 °C rule |
+| GFP T64S, FLAG insertion, 11-residue deletion, truncation, 6-base insertion, 21-base deletion | the circle must equal the plasmid asked for | all seven **close to exactly the intended plasmid**, base for base |
+| Alanine scan, every third codon of a 240-residue gene | one residue changes, nothing else | 15+ edits, each **exactly one residue different** in the translated protein |
+| `E104K` in TEM-1 (Ambler numbering) | refuse, do not guess | refused: residue 104 is S, with the glutamates at 102 and 108 listed |
+| pUC19 with no CDS annotated | find the gene | the 286-residue TEM-1 β-lactamase found by reading frame, and `E102K` designed on it |
+| Human codon table, checked codon by codon | every codon codes for its listed residue | **found a proline codon filed under leucine**, now fixed |
 | **rs1801133** (MTHFR C677T), tetra-primer | matches the published assay | our inner primers have the **same 3' ends and the same deliberate mismatch** as the published set (Al-Qazzaz 2024); ours are shorter at the 5' end |
 | Published MTHFR primers, run through our simulator | 407 / 273 / 190 bp | **407 control, 273 for C, 189 for T** — the paper's own table and figure disagree by 3 bp, our arithmetic is self-consistent |
 | **rs6025** (Factor V Leiden), tetra-primer | three resolvable bands | 412 control, 172 G, 288 A; every check passes |
@@ -550,3 +625,13 @@ Worth knowing, because each would have produced quietly wrong output:
    so the assay's own intended bands were reported as unexpected products.
 12. **NCBI's gene FASTA holds the locus on every assembly it annotates**
    (GRCh38 and T2T), so every primer appeared to bind twice.
+13. **A proline codon was listed under leucine** in the human codon usage
+   table, which would have put the wrong residue in. A test that walks
+   every codon of every table against the genetic code caught it.
+14. **The natural stop codon was reported as a new one.** An in-frame
+   insertion moves the stop along; only a stop the edit cannot account
+   for is a fault.
+15. **Agilent's N adjustment was applied to deletions as well as
+   insertions**, which understated the Tm of a deletion primer by about
+   18 °C. Only inserted bases are in the primer but absent from the
+   template.

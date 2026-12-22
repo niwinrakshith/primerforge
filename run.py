@@ -13,6 +13,9 @@ Examples
   python run.py --clone --insert gene.fa --vector pET-28a.gb --tag His
   python run.py --clone --target "Klebsiella pneumoniae" --gene rcsA \
                 --vector pET-28a.gb --method gibson --tag-position c
+  python run.py --mutate "S450L" --plasmid my.gb --feature rpoB
+  python run.py --mutate "insert FLAG after residue 5" --plasmid my.gb
+  python run.py --mutate "delete residues 100-120" --plasmid my.gb --layout quikchange
   python run.py --snp rs1801133
   python run.py --snp "rpoB S450L" --target "M. tuberculosis" --gene rpoB
   python run.py --snp "A2143G" --target "H. pylori" --gene 23S --format simple
@@ -56,6 +59,18 @@ def main(argv=None) -> int:
                          "miss strains (auto), never, or always try")
     ap.add_argument("--gene-choice",
                     help="when --gene matches several genes, which one")
+    ap.add_argument("--mutate",
+                    help="a change to make: 'S450L', 'c.742G>A', "
+                         "'insert FLAG after residue 5', "
+                         "'delete residues 100-120', 'truncate at 250', "
+                         "'alanine scan 40-48'")
+    ap.add_argument("--layout", dest="mutate_method", default="auto",
+                    choices=["auto", "q5", "quikchange"],
+                    help="mutagenesis primer layout: back-to-back (q5) or "
+                         "overlapping (quikchange). Default: both, best "
+                         "first")
+    ap.add_argument("--host", help="codon usage for a new residue "
+                                   "(e. coli, human, yeast)")
     ap.add_argument("--snp",
                     help="a variant to genotype: an rs number, a mutation "
                          "such as 'rpoB S450L' (with --target and --gene), "
@@ -130,7 +145,20 @@ def main(argv=None) -> int:
                   extra_nontargets=list(a.also_exclude),
                   max_sets=a.sets, cache=Path(a.cache),
                   rt=a.rt, variant=a.variant)
-    if a.snp:
+    if a.mutate:
+        if not a.plasmid:
+            print("Error: --mutate needs --plasmid (the sequence to change)",
+                  file=sys.stderr)
+            return 2
+        req.mutate = True
+        req.mutate_spec = a.mutate
+        req.mutate_method = a.mutate_method
+        req.mutate_feature = a.feature
+        req.host = a.host
+        req.rt = False
+        req.plasmid_text = a.plasmid.read_text()
+        req.target = req.target or a.plasmid.stem
+    elif a.snp:
         req.snp = True
         req.snp_spec = a.snp
         req.snp_format = a.snp_format
@@ -180,6 +208,53 @@ def main(argv=None) -> int:
         for c in out.get("candidates", []):
             print(f"  {c['key']!r:32} {c['product']}  ({c['length']} bp)")
         return 3
+    if out.get("kind") == "mutate":
+        from primerforge.report import (METHOD_LABEL, mutate_csv,
+                                        mutate_html)
+        if not out.get("ok"):
+            print(f"\n{out.get('reason')}")
+            return 1
+        outdir = Path(a.out)
+        outdir.mkdir(parents=True, exist_ok=True)
+        import re as _re
+        pl = out["plasmid"]
+        print(f"\n{pl['name']}: {pl['length']} bp"
+              + (f", {pl['cds']} ({pl['residues']} aa)" if pl.get("cds")
+                 else ""))
+        for i, r in enumerate(out["results"]):
+            m = r["recommended"]
+            if not m:
+                print(f"\n{r['label']}: could not be designed")
+                continue
+            d = r["by_method"][m]
+            print(f"\n{r['label']}  ({METHOD_LABEL[m]})")
+            for o in d["oligos"]:
+                tail = (f"  5' {len(o['tail'])} nt carry the change"
+                        if o["tail"] else "")
+                print(f"  {o['name']:14} {o['seq']:56} "
+                      f"Tm {o['tm']:.1f}{tail}")
+            chk = d["check"]
+            print(f"  product {chk.get('product_len')} bp; "
+                  + ("closes to exactly the plasmid asked for"
+                     if chk.get("same_molecule") else "see problems below"))
+            for n_ in chk.get("notes", []):
+                print(f"  - {n_}")
+            for n_ in chk.get("problems", []):
+                print(f"  ! {n_}")
+            clean = (d.get("digest") or {}).get("clean") or []
+            if clean:
+                print(f"  screen with {clean[0]}")
+            elif d.get("screen"):
+                sx = d["screen"][0]
+                print(f"  a silent {sx['from']}>{sx['to']} at codon "
+                      f"{sx['codon']} would add a unique {sx['enzyme']} site")
+            safe = _re.sub(r"[^A-Za-z0-9._-]+", "_",
+                           r["label"]).strip("_") or "edit"
+            rpt = mutate_html(out, outdir / f"{safe}_mutagenesis.html", i)
+            print(f"  report: {rpt}")
+        csvp = mutate_csv(out, outdir / "mutagenesis_primers.csv")
+        print(f"\nCSV (for ordering): {csvp}")
+        return 0
     if out.get("kind") == "snp":
         from primerforge.report import snp_csv, snp_html
         if not out.get("ok"):

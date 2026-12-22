@@ -34,6 +34,8 @@ EXAMPLES = [
      "sequencing primers to cover my whole plasmid"),
     ("SNP genotyping",
      "ARMS primers for rs1801133"),
+    ("Make a mutation",
+     "site-directed mutagenesis S450L in my plasmid"),
     ("Resistance mutation",
      "detect rpoB S450L in M. tuberculosis"),
     ("No gene \u2014 find one",
@@ -209,6 +211,68 @@ if p.walk:
     walk_std = st.checkbox("Use standard primers already on the vector "
                            "(M13, T7, SP6 …)", value=True)
 
+mut_text, mut_spec, mut_method, mut_feature, mut_host = None, None, "auto", None, None
+if p.mutate:
+    st.markdown("**The sequence to change** — GenBank keeps the feature "
+                "names, so residue numbers can be counted in the right "
+                "reading frame.")
+    mu_up = st.file_uploader("Upload the plasmid or sequence",
+                             type=["gb", "gbk", "genbank", "fa", "fasta",
+                                   "fna", "txt", "seq"], key="mut_up")
+    mu_paste = st.text_area("…or paste it", height=90, key="mut_paste")
+    mut_text = (mu_up.getvalue().decode("utf-8", "replace") if mu_up
+                else (mu_paste if mu_paste.strip() else None))
+    mfeats = []
+    if mut_text:
+        try:
+            from primerforge import mutate as _mut
+            from primerforge import plasmid as _mpm
+            _mp = _mpm.read_plasmid(mut_text)
+            mfeats = sorted({f["label"] for f in _mp["features"]})
+            _mt = (_mut.target_from_plasmid(_mp) if _mp["features"]
+                   else _mut.target_from_sequence(_mp["seq"],
+                                                  _mp["circular"],
+                                                  _mp["name"]))
+            st.caption(
+                f"{_mp['name']} · {len(_mp['seq'])} bp · "
+                f"{'circular' if _mp['circular'] else 'linear'}"
+                + (f" · counting residues in {_mt.cds_label} "
+                   f"({len(_mt.protein())} aa)" if _mt.has_cds else
+                   " · no reading frame found, so give base positions"))
+        except ValueError as e:
+            st.error(str(e))
+            mut_text = None
+    m1, m2 = st.columns([2, 1])
+    mut_spec = m1.text_input("The change", value=p.mutate_spec or "",
+                             help="S450L · Ser450Leu · c.742G>A · "
+                                  "insert FLAG after residue 5 · "
+                                  "delete residues 100-120 · "
+                                  "truncate at 250 · alanine scan 40-48"
+                             ).strip()
+    LAY = {"auto": "Pick the better one", "q5": "Back-to-back (NEB Q5)",
+           "quikchange": "Overlapping (QuikChange)"}
+    mut_method = m2.selectbox(
+        "Primer layout", list(LAY), format_func=LAY.get,
+        index=list(LAY).index(p.mutate_method) if p.mutate_method in LAY
+        else 0,
+        help="Back-to-back primers amplify exponentially and are what NEB "
+             "advise; the overlapping layout is the classic QuikChange "
+             "one and amplifies in a line.")
+    m3, m4 = st.columns(2)
+    choices = ["(work it out)"] + mfeats
+    pick = m3.selectbox("Count residues in", choices,
+                        index=choices.index(mut_feature)
+                        if mut_feature in choices else 0,
+                        help="Which coding sequence a residue number "
+                             "refers to.")
+    mut_feature = None if pick.startswith("(") else pick
+    HOSTS = {"e. coli": "E. coli", "human": "Human", "yeast": "Yeast"}
+    mut_host = m4.selectbox(
+        "Codon usage", list(HOSTS), format_func=HOSTS.get,
+        index=list(HOSTS).index(p.host.lower()) if p.host
+        and p.host.lower() in HOSTS else 0,
+        help="Which codon to use for a new residue, and for a tag.")
+
 snp_spec, snp_sequence, snp_format, control_size = None, None, "auto", 450
 if p.snp:
     st.markdown("**The variant** — an rs number, a mutation in a gene "
@@ -359,6 +423,12 @@ go = st.button("Design", type="primary", width="stretch")
 
 # ---------------------------------------------------------------- run
 if go:
+    if p.mutate and not mut_text:
+        st.error("Upload or paste the sequence to change first.")
+        st.stop()
+    if p.mutate and not mut_spec:
+        st.error("Say what to change, for example S450L.")
+        st.stop()
     if p.snp and not (snp_spec or snp_sequence):
         st.error("Name the variant first, or paste a sequence with it "
                  "marked as [C/T].")
@@ -372,7 +442,7 @@ if go:
     if p.kind == "plasmid" and not plasmid_text:
         st.error("Upload or paste the plasmid first.")
         st.stop()
-    if not organism.strip() and not p.snp:
+    if not organism.strip() and not p.snp and not p.mutate:
         st.error("Name an organism, gene family or sequence first.")
         st.stop()
 
@@ -385,7 +455,7 @@ if go:
         gene=(seq_text.strip() or (gene_list[0] if gene_list else None)),
         mode=mode,
         kind=(p.kind or "auto"),
-        host=host.strip() or None,
+        host=(mut_host if p.mutate else (host.strip() or None)),
         n_target_genomes=min(n_t, 20),
         n_genomes=n_t,
         degenerate=degen,
@@ -415,6 +485,10 @@ if go:
         walk_strands=walk_strands,
         read_len=read_len,
         walk_vector_primers=walk_std,
+        mutate=p.mutate,
+        mutate_spec=mut_spec,
+        mutate_method=mut_method,
+        mutate_feature=mut_feature,
         snp=p.snp,
         snp_spec=snp_spec,
         snp_sequence=snp_sequence,
@@ -423,6 +497,8 @@ if go:
     )
     if p.walk:
         req.plasmid_text = walk_text
+    if p.mutate and mut_text:
+        req.plasmid_text = mut_text
     if p.kind == "plasmid":
         req.host = host.strip() or "Escherichia coli"
 
@@ -798,6 +874,93 @@ class _WalkView:
         return self._w[k]
 
 
+def render_mutate(out: dict) -> None:
+    from primerforge.report import METHOD_LABEL
+    pl = out["plasmid"]
+    st.subheader(pl["name"])
+    st.caption(f"{pl['length']} bp · "
+               f"{'circular' if pl['circular'] else 'linear'}"
+               + (f" · residues counted in {pl['cds']} "
+                  f"({pl['residues']} aa)" if pl.get("cds") else ""))
+    for n in out.get("notes", []):
+        st.info(n)
+    for i, r in enumerate(out["results"]):
+        if len(out["results"]) > 1:
+            st.markdown(f"### {r['label']}")
+        if not r["recommended"]:
+            why = next((d.get("reason") for d in r["by_method"].values()
+                        if d.get("reason")), "could not be designed")
+            st.warning(why)
+            continue
+        order = [r["recommended"]] + [m for m in r["by_method"]
+                                      if m != r["recommended"]]
+        labels = [METHOD_LABEL[m] + (" — recommended"
+                                     if m == r["recommended"] else "")
+                  for m in order]
+        for tab, m in zip(st.tabs(labels), order):
+            with tab:
+                _render_edit(out, r, m, i)
+
+
+def _render_edit(out: dict, r: dict, method: str, idx: int) -> None:
+    from primerforge.report import mutate_csv, mutate_html
+    d = r["by_method"][method]
+    if not d.get("ok"):
+        st.warning(d.get("reason", "could not be designed"))
+        return
+    st.html(figures.mutate_map(d, r["edit"]))
+    rows = []
+    for o in d["oligos"]:
+        note = []
+        if o["tail"]:
+            note.append(f"5' {len(o['tail'])} nt carry the change")
+        note += o["warnings"]
+        rows.append({"Primer": o["name"], "Sequence (5'→3')": o["seq"],
+                     "nt": o["length"], "Tm": f"{o['tm']:.1f} °C",
+                     "GC": f"{o['gc']:.0f}%", "Notes": "; ".join(note)})
+    st.dataframe(rows, hide_index=True, width="stretch")
+    st.caption(d["layout"])
+    chk = d["check"]
+    if chk.get("same_molecule") and not chk["problems"]:
+        st.success(f"The {chk['product_len']} bp product closes to exactly "
+                   "the plasmid asked for.")
+    for n in chk.get("notes", []):
+        st.caption(n)
+    for n in chk.get("problems", []):
+        st.error(n)
+    dg = d.get("digest") or {}
+    with st.expander("Screening the colonies"):
+        if dg.get("gained") or dg.get("lost"):
+            st.dataframe(
+                [{"Enzyme": x["enzyme"], "Sites before": x["before"],
+                  "Sites after": x["after"],
+                  "Change": "gained" if x["after"] > x["before"] else "lost"}
+                 for x in (dg.get("gained", []) + dg.get("lost", []))[:12]],
+                hide_index=True, width="stretch")
+        else:
+            st.caption("No enzyme changes its cutting, so screen by "
+                       "sequencing or colony PCR.")
+        for sopt in d.get("screen", [])[:4]:
+            st.caption(f"A silent {sopt['from']}>{sopt['to']} at codon "
+                       f"{sopt['codon']} would add a unique "
+                       f"{sopt['enzyme']} site without touching the "
+                       "protein.")
+    with st.expander("At the bench"):
+        for step in d.get("protocol", []):
+            st.markdown(f"- {step}")
+    rd = Path(out["run_dir"])
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", r["label"]).strip("_") or "edit"
+    hp = mutate_html(out, rd / f"report_{idx}_{method}.html", idx, method)
+    cp = mutate_csv(out, rd / f"primers_{idx}_{method}.csv", method)
+    c1, c2 = st.columns(2)
+    c1.download_button("HTML report", hp.read_bytes(),
+                       file_name=f"{safe}_{method}.html", mime="text/html",
+                       width="stretch", key=f"mh_{idx}_{method}")
+    c2.download_button("CSV for ordering", cp.read_bytes(),
+                       file_name=f"{safe}_{method}.csv", mime="text/csv",
+                       width="stretch", key=f"mc_{idx}_{method}")
+
+
 def render_snp(out: dict) -> None:
     from primerforge.report import FORMAT_NAME
     v = out["variant"]
@@ -887,6 +1050,14 @@ def _render_assay(out: dict, fmt: str) -> None:
     d2.download_button("CSV for ordering", cp.read_bytes(),
                        file_name=f"{safe}_{fmt}.csv", mime="text/csv",
                        width="stretch", key=f"c_{fmt}")
+
+
+if out and out.get("kind") == "mutate":
+    if not out.get("ok"):
+        st.warning(out.get("reason", "nothing designed"))
+    else:
+        render_mutate(out)
+    st.stop()
 
 
 if out and out.get("kind") == "snp":

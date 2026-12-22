@@ -155,6 +155,19 @@ NT_CHANGE = re.compile(r"\b(?:c\.|g\.|position\s+|nt\s+)?(\d{1,7})\s*"
 BASE_CHANGE = re.compile(r"\b([ACGT])\s*(?:>|->)\s*([ACGT])\b")
 RRNA_GENE = re.compile(r"\b(16S|23S|5S|rrl|rrs|rrn[A-H])\b", re.I)
 
+# --- site-directed mutagenesis
+MUT_WORDS = re.compile(
+    r"\b(site[- ]directed mutagenesis|mutagenesis|mutagenic|quikchange|"
+    r"quick ?change|q5 sdm|introduce (?:a |the )?(?:point )?mutation|"
+    r"make (?:a |the )?mutation|mutate|change (?:residue|codon|base)|"
+    r"knock in|truncate|alanine scan\w*)\b", re.I)
+MUT_EDIT = re.compile(
+    r"\b(insert|delete|deletion|remove|truncate|add)\b", re.I)
+MUT_METHOD = (("quikchange", r"quik ?change|quick ?change|overlapping"),
+              ("q5", r"\bq5\b|back[- ]to[- ]back|non[- ]overlapping|neb"))
+HOST_WORD = re.compile(r"\b(e\.? ?coli|human|mammalian|hek|cho|yeast|"
+                       r"s\.? cerevisiae|pichia|bl21)\b", re.I)
+
 
 CLONE_WORDS = re.compile(
     r"\b(clone|cloning|cloned|subclone|sub-clone|express(?:ion)? construct|"
@@ -300,6 +313,10 @@ class Parsed:
     snp: bool = False
     snp_spec: str | None = None
     snp_format: str | None = None
+    mutate: bool = False
+    mutate_spec: str | None = None
+    mutate_method: str | None = None
+    host: str | None = None
 
     def summary(self) -> str:
         bits = []
@@ -314,6 +331,19 @@ class Parsed:
             bits.append("**qPCR with probe**" if self.mode == "qpcr" else
                         "**qPCR, SYBR Green**" if self.mode == "sybr"
                         else "**conventional PCR**")
+            return "; ".join(bits)
+        if self.mutate:
+            bits = ["**site-directed mutagenesis**"]
+            if self.mutate_spec:
+                bits.append(f"change **{self.mutate_spec}**")
+            bits.append({"q5": "**back-to-back** primers (NEB Q5 style)",
+                         "quikchange": "**overlapping** primers "
+                                       "(QuikChange style)"}.get(
+                             self.mutate_method or "",
+                             "**back-to-back** primers, with the "
+                             "overlapping layout alongside"))
+            if self.host:
+                bits.append(f"codons for **{self.host}**")
             return "; ".join(bits)
         if self.snp:
             bits = ["**SNP genotyping**"]
@@ -432,13 +462,29 @@ def parse(text: str) -> Parsed:
     else:
         p.uncertain.append("assay type not stated — assuming qPCR with probe")
 
+    # ---- site-directed mutagenesis: making a change, not detecting one.
+    # An edit written out in full ("insert FLAG after residue 5") says so
+    # by itself; a bare change ("S450L") could as easily be a variant to
+    # detect, so that one needs a mutagenesis word beside it.
+    spec, explicit = _mut_spec(t)
+    if explicit or (MUT_WORDS.search(t) and spec) or MUT_WORDS.search(t):
+        p.mutate = True
+        p.mutate_spec = spec
+        for name, pat in MUT_METHOD:
+            if re.search(pat, t, re.I):
+                p.mutate_method = name
+                break
+        hm = HOST_WORD.search(t)
+        if hm:
+            p.host = hm.group(1)
+
     # ---- SNP genotyping: an rs number, a named variant, or a sequence
     # with the variant written in. A coding change (S450L) needs the gene
     # and organism, so it is picked up at the end, once those are known.
     rs = RS_ID.search(t)
     known = snp_known(t)
     inline = INLINE_VARIANT.search(text or "")
-    if rs or known or inline:
+    if (rs or known or inline) and not p.mutate:
         p.snp = True
         if inline:
             p.sequence = re.sub(r"\s+", "", inline.group(1))
@@ -455,7 +501,7 @@ def parse(text: str) -> Parsed:
         _snp_format(p, t, low)
 
     # ---- sequencing walk
-    if WALK_WORDS.search(t) and not p.snp \
+    if WALK_WORDS.search(t) and not p.snp and not p.mutate \
             and not re.search(r"\bqpcr|probe\b", low):
         p.walk = True
         rm = WALK_REGION.search(t)
@@ -470,7 +516,7 @@ def parse(text: str) -> Parsed:
             p.read_len = max(200, min(900, int(lm.group(1))))
 
     # ---- cloning: the destination vector, the method, the tag
-    if CLONE_WORDS.search(t) and not p.walk and not p.snp:
+    if CLONE_WORDS.search(t) and not p.walk and not p.snp and not p.mutate:
         p.clone = True
         for name, pat in METHOD_WORDS:
             if re.search(pat, t, re.I):
@@ -704,7 +750,7 @@ def parse(text: str) -> Parsed:
     # ---- plasmids: the sequence comes from a file; read the job here
     pm = PLASMID_WORDS.search(t)
     if pm and not p.panels and p.kind != "amr" and not p.clone \
-            and not p.walk and not p.snp:
+            and not p.walk and not p.snp and not p.mutate:
         p.kind = "plasmid"
         named = PLASMID_WORDS.search(t)
         vec = next((m.group(2) for m in PLASMID_WORDS.finditer(t) if m.group(2)), None)
@@ -727,7 +773,31 @@ def parse(text: str) -> Parsed:
             p.mode = "conventional"
             p.uncertain = [u for u in p.uncertain if "assay type" not in u]
     _snp_finish(p, t, low)
+    if p.mutate:
+        p.kind = None
+        p.panels = []
+        p.uncertain = [u for u in p.uncertain if "assay type" not in u]
     return p
+
+
+def _mut_spec(t: str) -> tuple:
+    """(the change, whether it is an edit that speaks for itself)."""
+    from .mutate import (DELETION, DELETION_ONE, INSERTION, NT_CHANGE,
+                         PROTEIN_CHANGE, SCAN, STOP_AT, _three_to_one)
+    for rx in (SCAN, STOP_AT, INSERTION, DELETION, DELETION_ONE):
+        m = rx.search(t)
+        if m:
+            return m.group(0), True
+    m = NT_CHANGE.search(t)
+    if m:
+        return m.group(0), False
+    long_form = _three_to_one(t)
+    if long_form:
+        return long_form, False
+    m = PROTEIN_CHANGE.search(t)
+    if m:
+        return m.group(0), False
+    return None, False
 
 
 def _snp_format(p: "Parsed", t: str, low: str) -> None:
@@ -786,7 +856,16 @@ def to_request(p: Parsed, **overrides):
         kw["n_genomes"] = max(3, min(50, p.n_target_genomes))
     if p.n_nontarget_species is not None:
         kw["n_nontarget_species"] = p.n_nontarget_species
-    if p.snp:
+    if p.mutate:
+        kw["mutate"] = True
+        kw["mutate_spec"] = p.mutate_spec
+        kw["mutate_method"] = p.mutate_method or "auto"
+        kw["host"] = p.host
+        kw["rt"] = False
+        kw["snp"] = False
+        if p.sequence:
+            kw["plasmid_text"] = p.sequence
+    if p.snp and not p.mutate:
         kw["snp"] = True
         kw["snp_spec"] = p.snp_spec
         kw["snp_format"] = p.snp_format or "auto"

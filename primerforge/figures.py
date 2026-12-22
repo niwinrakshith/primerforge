@@ -340,3 +340,70 @@ def snp_map(assay: dict, variant: dict, width: int = 760) -> str:
 def genotype_gel(lanes: dict, width: int = 560) -> str:
     """The three genotypes as gel lanes."""
     return gel_lanes([(name, sizes) for name, sizes in lanes.items()], width)
+
+
+def mutate_map(design: dict, edit: dict, width: int = 760) -> str:
+    """The edit and the two primers, drawn on the sequence around them."""
+    oligos = design["oligos"]
+    pos = edit["start"]
+    size = max(edit["end"] - edit["start"], len(edit["new"]), 1)
+    spans = []
+    for o in oligos:
+        n = o["length"]
+        if o["strand"] == "+":
+            a = pos - len(o["tail"]) if o["tail"] else pos
+            spans.append((o, a, a + n))
+        else:
+            b = edit["end"] + len(o["tail"]) if o["tail"] else edit["end"]
+            spans.append((o, b - n, b))
+    lo = min(min(a for _, a, _ in spans), pos) - 15
+    hi = max(max(b for _, _, b in spans), pos + size) + 15
+    span = max(hi - lo, 1)
+    pad = 16
+    plot_w = width - pad * 2
+    bar_y = 46
+    height = bar_y + 30 + len(oligos) * 18 + 24
+
+    def x(p):
+        return pad + plot_w * (p - lo) / span
+
+    p = [f'<svg viewBox="0 0 {width} {height}" width="100%" role="img" '
+         f'aria-label="the edit and its primers" '
+         f'style="font:11px ui-sans-serif,system-ui">']
+    p.append(f'<rect x="{pad}" y="{bar_y}" width="{plot_w}" height="10" '
+             f'rx="3" fill="var(--box,#e9e9e9)"/>')
+    a, b = x(pos), x(pos + size)
+    colour = {"substitution": INK, "insertion": F_COLOR,
+              "deletion": R_COLOR}.get(edit["kind"], INK)
+    p.append(f'<rect x="{a:.1f}" y="{bar_y - 5}" '
+             f'width="{max(b - a, 3):.1f}" height="20" rx="3" '
+             f'fill="{colour}"/>')
+    p.append(f'<text x="{(a + b) / 2:.1f}" y="{bar_y - 12}" fill="{INK}" '
+             f'text-anchor="middle">{_e(edit["label"])}</text>')
+    y = bar_y + 28
+    for o, s0, s1 in spans:
+        col = F_COLOR if o["strand"] == "+" else R_COLOR
+        xa, xb = x(s0), x(s1)
+        p.append(f'<rect x="{xa:.1f}" y="{y}" width="{max(xb - xa, 2):.1f}" '
+                 f'height="9" rx="2.5" fill="{col}" opacity="0.85"/>')
+        if o["tail"]:
+            tl = len(o["tail"])
+            ta, tb = (xa, x(s0 + tl)) if o["strand"] == "+" else \
+                     (x(s1 - tl), xb)
+            p.append(f'<rect x="{ta:.1f}" y="{y}" '
+                     f'width="{max(tb - ta, 2):.1f}" height="9" rx="2.5" '
+                     f'fill="{col}" opacity="0.45"/>')
+        tip = xb if o["strand"] == "+" else xa
+        d = 5 if o["strand"] == "+" else -5
+        p.append(f'<path d="M{tip:.1f},{y} l{d},4.5 l{-d},4.5 z" '
+                 f'fill="{col}"/>')
+        side = "end" if o["strand"] == "-" else "start"
+        tx = (xa - 5) if side == "end" else (xb + 6)
+        p.append(f'<text x="{tx:.1f}" y="{y + 8}" fill="{MUTED}" '
+                 f'text-anchor="{side}">{_e(o["name"])}</text>')
+        y += 18
+    p.append(f'<text x="{pad}" y="{height - 7}" fill="{MUTED}">'
+             f'{hi - lo} bp shown; the pale part of a primer is the tail '
+             f'that does not match the template</text>')
+    p.append("</svg>")
+    return "".join(p)
