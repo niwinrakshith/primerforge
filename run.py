@@ -37,7 +37,27 @@ from pathlib import Path
 
 from primerforge.pipeline import Request, run
 from primerforge.report import (FORMAT_NAME as FORMATS, csv_report,
-                                html_report, text_report)
+                                html_report, order_csv, text_report)
+
+
+def _order_sheet(out, outdir, stem):
+    """The supplier upload file, written beside every report."""
+    pr = out.get("protocol") or {}
+    if not pr.get("oligos"):
+        return None
+    path = order_csv(out, Path(outdir) / f"{stem}_order.csv",
+                     pr.get("supplier", "idt"))
+    n = len(pr["oligos"])
+    print(f"Order sheet ({pr['supplier_label']}, {n} oligo"
+          f"{'s' if n != 1 else ''}): {path}")
+    if pr.get("mix"):
+        m = pr["mix"]
+        print(f"Master mix for {m['reactions']} reactions: "
+              f"{m['mix_per_reaction_uL']} ul per tube + "
+              f"{m['template_uL']} ul template"
+              + (f", anneal at {pr['anneal']['ta']} C"
+                 if pr["anneal"].get("ok") else ""))
+    return path
 
 
 def main(argv=None) -> int:
@@ -63,6 +83,12 @@ def main(argv=None) -> int:
                          "miss strains (auto), never, or always try")
     ap.add_argument("--gene-choice",
                     help="when --gene matches several genes, which one")
+    ap.add_argument("--reactions", type=int, default=10,
+                    help="how many reactions the master mix is for "
+                         "(default 10)")
+    ap.add_argument("--supplier", default="idt",
+                    choices=["idt", "sigma", "eurofins", "plain"],
+                    help="whose order form to lay the oligos out for")
     ap.add_argument("--barcode",
                     help="the group to cover with one primer pair: "
                          "bacteria, fungi, insects, Enterobacteriaceae ...")
@@ -230,6 +256,8 @@ def main(argv=None) -> int:
               file=sys.stderr)
         return 2
     req.asked = " ".join(sys.argv[1:])
+    req.reactions = a.reactions
+    req.supplier = a.supplier
     try:
         out = run(req)
     except Exception as e:                                # noqa: BLE001
@@ -281,6 +309,7 @@ def main(argv=None) -> int:
         rpt = barcode_html(out, outdir / f"{safe}_barcode.html")
         csvp = barcode_csv(out, outdir / f"{safe}_barcode.csv")
         print(f"\nHTML report: {rpt}\nCSV (for ordering): {csvp}")
+        _order_sheet(out, outdir, safe)
         return 0
     if out.get("kind") == "mutate":
         from primerforge.report import (METHOD_LABEL, mutate_csv,
@@ -328,6 +357,7 @@ def main(argv=None) -> int:
             print(f"  report: {rpt}")
         csvp = mutate_csv(out, outdir / "mutagenesis_primers.csv")
         print(f"\nCSV (for ordering): {csvp}")
+        _order_sheet(out, outdir, "mutagenesis")
         return 0
     if out.get("kind") == "snp":
         from primerforge.report import snp_csv, snp_html
@@ -368,6 +398,7 @@ def main(argv=None) -> int:
         rpt = snp_html(out, outdir / f"{safe}_snp.html")
         csvp = snp_csv(out, outdir / f"{safe}_snp.csv")
         print(f"\nHTML report: {rpt}\nCSV (for ordering): {csvp}")
+        _order_sheet(out, outdir, safe)
         return 0
     if out.get("kind") == "walk":
         from primerforge.report import walk_csv, walk_html
@@ -394,6 +425,7 @@ def main(argv=None) -> int:
         rpt = walk_html(out, outdir / f"{safe}_walk.html")
         csvp = walk_csv(out, outdir / f"{safe}_walk.csv")
         print(f"\nHTML report: {rpt}\nCSV (for ordering): {csvp}")
+        _order_sheet(out, outdir, safe)
         return 0
     if out.get("kind") == "clone":
         from primerforge.report import clone_csv, clone_html
@@ -418,6 +450,7 @@ def main(argv=None) -> int:
         rpt = clone_html(out, outdir / f"{safe}_clone.html")
         csvp = clone_csv(out, outdir / f"{safe}_clone.csv")
         print(f"\nHTML report: {rpt}\nCSV (for ordering): {csvp}")
+        _order_sheet(out, outdir, safe)
         return 0
     if out.get("kind") == "rt":
         from primerforge.report import rt_csv, rt_html
@@ -436,6 +469,7 @@ def main(argv=None) -> int:
         rpt = rt_html(out, outdir / f"{safe}_rt.html")
         csvp = rt_csv(out, outdir / f"{safe}_rt.csv")
         print(f"\nHTML report: {rpt}\nCSV (for ordering): {csvp}")
+        _order_sheet(out, outdir, safe)
         return 0
     if out.get("kind") == "plasmid":
         from primerforge.report import plasmid_csv, plasmid_html
@@ -455,6 +489,7 @@ def main(argv=None) -> int:
             print(f"{job:12} {s_['forward']['seq']}  {s_['reverse']['seq']}  "
                   f"{(s_.get('bands') or {}).get('with_insert') or s_['pair']['amplicon_len']}")
         print(f"\nHTML report: {rpt}\nCSV (for ordering): {csvp}")
+        _order_sheet(out, outdir, safe)
         return 0
     print()
     print(text_report(out))
@@ -466,6 +501,7 @@ def main(argv=None) -> int:
     csvp = csv_report(out, outdir / f"{safe}.csv")
     print(f"\nHTML report: {rpt}")
     print(f"CSV (for ordering): {csvp}")
+    _order_sheet(out, Path(a.out), stem)
     return 0 if out.get("ok") else 1
 
 

@@ -218,6 +218,98 @@ def _stamp_html(out: dict) -> str:
     return row
 
 
+def _order_html(out: dict) -> str:
+    """What to order and how to run it, if the run produced oligos."""
+    e = html.escape
+    pr = out.get("protocol")
+    if not pr or not pr.get("oligos"):
+        return ""
+    p = ["<h2 class=pagebreak>What to order</h2>"]
+    p.append(f"<p class=meta>Laid out for {e(pr['supplier_label'])}. "
+             "Scale and purification are picked per oligo: a probe is "
+             "HPLC because unpurified chains carry the reporter without "
+             "the quencher and raise every well's background.</p>")
+    head, rows = pr["order_header"], pr["order_rows"]
+    p.append("<table><tr>"
+             + "".join(f"<th>{e(str(h))}</th>" for h in head) + "</tr>")
+    for r in rows:
+        cells = "".join(
+            f"<td class={'seq' if i == 1 else 'x'}>{e(str(c))}</td>"
+            for i, c in enumerate(r))
+        p.append(f"<tr>{cells}</tr>")
+    p.append("</table>")
+    notes = [o["note"] for o in pr["oligos"] if o.get("note")]
+    for n in dict.fromkeys(notes):
+        p.append(f"<p class=meta>{e(n)}</p>")
+    p.append("<h2>When the tubes arrive</h2>")
+    p.append("<table><tr><th>Oligo</th><th>Buffer for a 100 uM stock</th>"
+             "</tr>")
+    for r in pr["resuspension"]:
+        p.append(f"<tr><td>{e(r['name'])}</td>"
+                 f"<td>{r['buffer_uL']} ul TE "
+                 f"<span class=meta>(if the tube says "
+                 f"{r['assume_nmol']:.0f} nmol)</span></td></tr>")
+    p.append("</table>")
+    d = pr["dilution"]
+    p.append(f"<p class=meta>Working stock: {d['stock_uL']} ul of the "
+             f"100 uM stock into {d['water_uL']} ul of water gives "
+             f"{d['total_uL']} ul at {d['working_uM']} uM, which is what "
+             "the mix below assumes.</p>")
+    if pr.get("mix"):
+        m = pr["mix"]
+        p.append(f"<h2>Master mix, {m['reactions']} reactions "
+                 f"({m['label']})</h2>")
+        p.append("<table><tr><th>Component</th><th>Per reaction</th>"
+                 f"<th>For {m['reactions']} + {m['excess_pct']}%</th></tr>")
+        for r in m["rows"]:
+            p.append(f"<tr><td>{e(r['component'])}</td>"
+                     f"<td>{r['per_reaction_uL']} ul</td>"
+                     f"<td>{r['mix_uL']} ul</td></tr>")
+        p.append(f"<tr><td><b>mix per tube</b></td><td colspan=2>"
+                 f"<b>{m['mix_per_reaction_uL']} ul</b>, then "
+                 f"{m['template_uL']} ul template "
+                 f"({e(m['template_note'])})</td></tr>")
+        p.append("</table>")
+    if pr.get("mix_note"):
+        p.append(f"<div class=adj>{e(pr['mix_note'])}</div>")
+    for tube in pr.get("tubes") or []:
+        p.append(f"<p class=meta>Tube {e(str(tube['allele']))}: "
+                 + ", ".join(e(x) for x in tube["primers"])
+                 + f" &rarr; {tube['product_bp']} bp</p>")
+    if pr.get("cycling"):
+        p.append("<h2>Cycling</h2><table><tr><th>Step</th><th>Temp</th>"
+                 "<th>Time</th><th></th></tr>")
+        for c in pr["cycling"]:
+            p.append(f"<tr><td>{e(c['step'])}</td><td>{e(c['temp'])}</td>"
+                     f"<td>{e(c['time'])}</td>"
+                     f"<td class=meta>{e(c['note'])}</td></tr>")
+        p.append("</table>")
+        if pr["anneal"].get("ok"):
+            a = pr["anneal"]
+            p.append(f"<p class=meta>Annealing at {a['ta']} C: "
+                     f"{e(a['why'])} ({a['lowest_tm']} C). The primers are "
+                     f"{a['spread']} C apart. First time out, try "
+                     f"{a['gradient'][0]}-{a['gradient'][-1]} C.</p>")
+    p.append("<h2>Running it</h2><ol>")
+    for step in pr["steps"]:
+        p.append(f"<li>{e(step)}</li>")
+    p.append("</ol>")
+    if pr.get("controls"):
+        p.append("<h2>Controls</h2><table><tr><th>Control</th><th>What</th>"
+                 "<th>Why</th></tr>")
+        for name, what, why in pr["controls"]:
+            p.append(f"<tr><td>{e(name)}</td><td>{e(what)}</td>"
+                     f"<td class=meta>{e(why)}</td></tr>")
+        p.append("</table>")
+    if pr.get("trouble"):
+        p.append("<details><summary>If it does not work</summary>")
+        for what, why in pr["trouble"]:
+            p.append(f"<p><b>{e(what)}</b><br><span class=meta>{e(why)}"
+                     "</span></p>")
+        p.append("</details>")
+    return "".join(p)
+
+
 def _methods_html(out: dict) -> str:
     from .runinfo import methods
     text = methods(out)
@@ -270,6 +362,7 @@ def shell(title: str, subtitle: str, body: str, out: dict | None = None,
     for n in out.get("notes", []) or []:
         p.append(f"<div class=adj>{e(str(n))}</div>")
     p.append(body)
+    p.append(_order_html(out))
     p.append(_methods_html(out))
     p.append(_appendix_html(out))
     p.append(f"<p class=note>{e(limits)}</p>")
@@ -1192,6 +1285,9 @@ def write_report(out: dict, folder, stem: str = "report") -> dict:
         paths["csv"] = make_csv(out, folder / f"{stem}.csv")
     except Exception:                                         # noqa: BLE001
         pass                      # a run with nothing to order has no CSV
+    if (out.get("protocol") or {}).get("oligos"):
+        paths["order"] = order_csv(out, folder / f"{stem}_order.csv",
+                                   out["protocol"]["supplier"])
     return paths
 
 
@@ -1218,3 +1314,18 @@ def suggested_name(out: dict) -> str:
         extra = (out.get("variant") or {}).get("name", "")
         who = out.get("organism") or ""
     return safe_name(who, extra, kind)
+
+
+def order_csv(out: dict, path: Path, supplier: str = "idt") -> Path:
+    """The order sheet on its own, to upload to the supplier."""
+    from . import order as _order
+    pr = out.get("protocol")
+    if pr and pr.get("supplier") == supplier:
+        head, rows = pr["order_header"], pr["order_rows"]
+    else:
+        head, rows = _order.sheet(_order.for_order(out), supplier)
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(head)
+        w.writerows(rows)
+    return Path(path)

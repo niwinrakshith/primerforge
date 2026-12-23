@@ -179,6 +179,45 @@ zebrafish, CHO ...).
 **SYBR Green** is a third assay type alongside qPCR-with-probe and
 conventional PCR: qPCR-sized products, no probe.
 
+## Ordering and running it
+
+Every report ends with the two things that otherwise get done by hand on
+the morning the oligos are needed.
+
+**An order sheet**, laid out for IDT's bulk-input box, Sigma, Eurofins,
+or as a plain table, and written as a separate CSV you can upload. Each
+oligo gets its own scale and purification rather than one setting for
+all: a probe is always HPLC, because unpurified synthesis leaves chains
+that carry the reporter but not the quencher and those lift the
+background of every well; a 50-mer is HPLC and a 70-mer PAGE; a plain
+20-mer is desalted. Two probes in one tube are given different
+reporters and the channel to read each in. A degenerate primer is
+flagged as a machine mix, and inosine is called what it is — one base
+that pairs with all four, not a mixture.
+
+**The bench protocol**, worked out from the design rather than copied
+from a template:
+
+- how much TE makes a 100 uM stock from the nmol the tube states, and
+  the working dilution under it;
+- a master mix table for however many reactions you ask for, with 10%
+  over for pipetting, which adds up exactly to the reaction volume;
+- the annealing temperature the primers imply — five degrees under the
+  lower Tm for Taq, the lower Tm plus three for Q5, as NEB specify — with
+  a gradient to try the first time;
+- extension time from the real amplicon length;
+- the controls that run belongs with, and what to change when it fails.
+
+The protocol knows what kind of reaction it is for. A sequencing walk
+gets no master mix, because each primer goes in its own reaction. A
+two-tube genotyping assay is told plainly that the two allele-specific
+primers must never share a mix, and which oligo goes in which tube.
+Mutagenesis gets Q5 cycling and the KLD step; the QuikChange layout gets
+DpnI and no ligation.
+
+No prices: they change, they differ by account, and nothing here places
+an order.
+
 ## The report
 
 Every mode writes the same document, whatever the design was: the
@@ -561,7 +600,7 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
 python3 -m pytest tests -q
 ```
 
-401 tests, offline: no network, no BLAST. They cover the adaptive rules, the
+444 tests, offline: no network, no BLAST. They cover the adaptive rules, the
 3'-end binding rule, gene lookup, prompt parsing and the figures, including
 regressions for every bug found during the build.
 
@@ -585,6 +624,7 @@ primerforge/snp.py         variants, ARMS primers, allele-specific probes
 primerforge/mutate.py      edits, mutagenic primers, the plasmid that results
 primerforge/barcode.py     markers, published pairs, coverage, resolution
 primerforge/runinfo.py     versions, provenance, the methods paragraph
+primerforge/order.py       scale, purification, order sheets, master mixes
 primerforge/conserved.py   automatic region search
 primerforge/design.py      Primer3 wrapper, probe post-checks
 primerforge/ispcr.py       BLAST in-silico PCR, scoring
@@ -604,6 +644,11 @@ reports/                   HTML and CSV output
 | *C. jejuni* `hipO`, qPCR | specific | 5/5 targets, clean against 6 relatives |
 | Every mode's report, rendered end to end | one shape for all of them | mutagenesis, walk, SNP and metabarcoding reports all carry the same header, print rules, methods paragraph and appendix |
 | A report opened with no internet | must still render | **no script, image, link or font is fetched**; stylesheet and figures are inline, checked by test |
+| Master mix arithmetic, every recipe | the parts must fill the tube exactly | components plus template equal the reaction volume to 0.01 ul, and the mix carries 10% over |
+| Resuspension volume | 8 nmol to 100 uM | **80 ul**, and the stock checks back out at 100 uM |
+| Annealing temperature | Taq under the Tm, Q5 above it | 58 C primers give **53 C for Taq and 61 C for Q5**, which is NEB's own rule |
+| A sequencing walk | has no master mix | mix and cycling are empty, and the step says each primer goes in its own reaction |
+| Two-tube ARMS | the allele primers must not be pooled | flagged, with the contents of each tube listed separately |
 | Every catalogued 16S primer, against the real E. coli 16S gene | land where their names say | **all six pairs land exactly where E. coli numbering puts them** (27F at 8-27, 515F at 515, 806R ending at 806, 1492R at 1492) |
 | Folmer and Leray amplicons, measured on real insect COI | 658 bp and 313 bp between the primers | **658 and 313 exactly**, from 709 bp and 365 bp amplicons less their primers |
 | 515F/806R across 30 diverse bacteria | high, with known gaps | 96.7%, **missing *Propionibacterium*** — the documented Actinobacteria gap in the EMP pair |

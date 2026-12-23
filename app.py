@@ -259,6 +259,17 @@ if p.barcode:
                        f"{min((len(v) for v in got.values()), default=0)}-"
                        f"{max((len(v) for v in got.values()), default=0)} bp")
 
+with st.expander("Ordering and bench settings"):
+    from primerforge.order import SUPPLIERS as _SUP
+    oc1, oc2 = st.columns(2)
+    reactions = oc1.number_input(
+        "Reactions to make mix for", min_value=1, max_value=384, value=10,
+        help="The master mix table is worked out for this many, plus 10% "
+             "for pipetting losses.")
+    supplier = oc2.selectbox(
+        "Order sheet layout", list(_SUP), format_func=_SUP.get,
+        help="The columns each supplier's upload form expects.")
+
 mut_text, mut_spec, mut_method, mut_feature, mut_host = None, None, "auto", None, None
 if p.mutate:
     st.markdown("**The sequence to change** — GenBank keeps the feature "
@@ -503,6 +514,8 @@ if go:
 
     req = Request(
         asked=st.session_state.prompt.strip(),
+        reactions=reactions,
+        supplier=supplier,
         target=organism.strip(),
         gene=(seq_text.strip() or (gene_list[0] if gene_list else None)),
         mode=mode,
@@ -933,6 +946,84 @@ class _WalkView:
         return self._w[k]
 
 
+def render_order(out: dict) -> None:
+    """What to order and how to run it, the same for every mode."""
+    pr = out.get("protocol")
+    if not pr or not pr.get("oligos"):
+        return
+    st.divider()
+    st.markdown("### What to order")
+    head, rows = pr["order_header"], pr["order_rows"]
+    st.dataframe([dict(zip(head, r)) for r in rows], hide_index=True,
+                 width="stretch")
+    st.caption(f"Laid out for {pr['supplier_label']}. A probe is HPLC "
+               "because unpurified chains carry the reporter without the "
+               "quencher and lift the background of every well.")
+    for n in dict.fromkeys(o["note"] for o in pr["oligos"] if o.get("note")):
+        st.caption(n)
+    rd = Path(out["run_dir"])
+    from primerforge.report import order_csv
+    op = order_csv(out, rd / "order.csv", pr["supplier"])
+    st.download_button("Order sheet (CSV)", op.read_bytes(),
+                       file_name=f"{pr['supplier']}_order.csv",
+                       mime="text/csv", width="stretch", key="ordercsv")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("**When the tubes arrive**")
+        st.dataframe([{"Oligo": r["name"],
+                       "TE for a 100 uM stock": f"{r['buffer_uL']} ul",
+                       "if the tube says": f"{r['assume_nmol']:.0f} nmol"}
+                      for r in pr["resuspension"]], hide_index=True,
+                     width="stretch")
+        d = pr["dilution"]
+        st.caption(f"Working stock: {d['stock_uL']} ul of that into "
+                   f"{d['water_uL']} ul water gives {d['total_uL']} ul at "
+                   f"{d['working_uM']} uM.")
+    with c2:
+        if pr.get("mix"):
+            m = pr["mix"]
+            st.markdown(f"**Master mix — {m['reactions']} reactions "
+                        f"({m['label']})**")
+            st.dataframe([{"Component": r["component"],
+                           "Per reaction": f"{r['per_reaction_uL']} ul",
+                           f"×{m['reactions']}+{m['excess_pct']}%":
+                           f"{r['mix_uL']} ul"} for r in m["rows"]],
+                         hide_index=True, width="stretch")
+            st.caption(f"{m['mix_per_reaction_uL']} ul per tube, then "
+                       f"{m['template_uL']} ul template: "
+                       f"{m['template_note']}.")
+    if pr.get("mix_note"):
+        st.warning(pr["mix_note"])
+    for tube in pr.get("tubes") or []:
+        st.caption(f"Tube {tube['allele']}: "
+                   + ", ".join(tube["primers"])
+                   + f" → {tube['product_bp']} bp")
+    if pr.get("cycling"):
+        st.markdown("**Cycling**")
+        st.dataframe([{"Step": c["step"], "Temp": c["temp"],
+                       "Time": c["time"], "": c["note"]}
+                      for c in pr["cycling"]], hide_index=True,
+                     width="stretch")
+        if pr["anneal"].get("ok"):
+            a = pr["anneal"]
+            st.caption(f"Annealing at {a['ta']} °C — {a['why']} "
+                       f"({a['lowest_tm']} °C); the primers are "
+                       f"{a['spread']} °C apart. First time out, try "
+                       f"{a['gradient'][0]}–{a['gradient'][-1]} °C.")
+    with st.expander("Running it, controls, and what to do if it fails"):
+        for i, step in enumerate(pr["steps"], 1):
+            st.markdown(f"{i}. {step}")
+        if pr.get("controls"):
+            st.markdown("**Controls**")
+            st.dataframe([{"Control": a, "What": b, "Why": c}
+                          for a, b, c in pr["controls"]], hide_index=True,
+                         width="stretch")
+        if pr.get("trouble"):
+            st.markdown("**If it does not work**")
+            for what, why in pr["trouble"]:
+                st.markdown(f"- **{what}** — {why}")
+
+
 def render_barcode(out: dict) -> None:
     from primerforge.barcode import PLATFORMS, with_adapters
     from primerforge.report import barcode_csv, barcode_html
@@ -1212,6 +1303,7 @@ if out and out.get("kind") == "barcode":
         st.warning(out.get("reason", "nothing designed"))
     else:
         render_barcode(out)
+        render_order(out)
     st.stop()
 
 
@@ -1220,6 +1312,7 @@ if out and out.get("kind") == "mutate":
         st.warning(out.get("reason", "nothing designed"))
     else:
         render_mutate(out)
+        render_order(out)
     st.stop()
 
 
@@ -1228,6 +1321,7 @@ if out and out.get("kind") == "snp":
         st.warning(out.get("reason", "nothing designed"))
     else:
         render_snp(out)
+        render_order(out)
     st.stop()
 
 
@@ -1248,6 +1342,7 @@ if out and out.get("kind") == "walk":
         d2.download_button("CSV for ordering", cp.read_bytes(),
                            file_name=f"{safe}_walk.csv", mime="text/csv",
                            width="stretch")
+        render_order(out)
     st.stop()
 
 
@@ -1272,6 +1367,7 @@ if out and out.get("kind") == "clone":
         d2.download_button("CSV for ordering", cp.read_bytes(),
                            file_name=f"{safe}_primers.csv", mime="text/csv",
                            width="stretch")
+        render_order(out)
     st.stop()
 
 
@@ -1292,6 +1388,7 @@ if out and out.get("kind") == "rt":
         d2.download_button("CSV for ordering", cp.read_bytes(),
                            file_name=f"{safe}_primers.csv", mime="text/csv",
                            width="stretch")
+        render_order(out)
     st.stop()
 
 
@@ -1302,6 +1399,7 @@ if out and out.get("kind") == "plasmid":
             st.caption("Features in this file: " + ", ".join(out["feature_names"]))
     else:
         render_plasmid(out)
+        render_order(out)
     st.stop()
 
 if out and out.get("needs_choice"):
@@ -1514,6 +1612,7 @@ if out:
         "Specificity is reported only against the genomes tested; a strain "
         "absent from NCBI cannot be checked. These are candidate designs and "
         "have not been validated at the bench.")
+    render_order(out)
 
 # ---------------------------------------------------------------- history
 with st.sidebar:

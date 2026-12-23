@@ -77,6 +77,8 @@ class Request:
     barcode_fasta: str | None = None  # the user's own reference sequences
     design_new: bool = True           # also design a pair from the group
     asked: str | None = None          # what the person typed, for the record
+    reactions: int = 10               # how many tubes the protocol is for
+    supplier: str = "idt"             # whose order form to lay out
     control_size: int = 450           # tetra-primer outer product
     workdir: Path = Path("runs")
     cache: Path = Path("cache/genomes")
@@ -353,8 +355,17 @@ def _slim(meta):
 def run(req: Request, progress=None) -> dict:
     """Every run goes out stamped with when it happened, what was asked,
     which versions did the work and what was tested."""
+    from .order import protocol
     from .runinfo import stamp
-    return stamp(_dispatch(req, progress), req)
+    out = stamp(_dispatch(req, progress), req)
+    if isinstance(out, dict) and out.get("ok"):
+        try:
+            out["protocol"] = protocol(out, req.reactions,
+                                       supplier=req.supplier)
+        except Exception as e:                                # noqa: BLE001
+            out.setdefault("notes", []).append(
+                f"could not work out the order sheet: {str(e)[:120]}")
+    return out
 
 
 def _dispatch(req: Request, progress=None) -> dict:
