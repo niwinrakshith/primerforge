@@ -501,7 +501,7 @@ def main(argv=None) -> int:
     csvp = csv_report(out, outdir / f"{safe}.csv")
     print(f"\nHTML report: {rpt}")
     print(f"CSV (for ordering): {csvp}")
-    _order_sheet(out, Path(a.out), stem)
+    _order_sheet(out, outdir, safe)
     return 0 if out.get("ok") else 1
 
 
