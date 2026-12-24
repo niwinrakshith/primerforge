@@ -1614,23 +1614,142 @@ if out:
         "have not been validated at the bench.")
     render_order(out)
 
-# ---------------------------------------------------------------- history
+# ------------------------------------------------------- projects, history
+from primerforge.projects import Store, compare as compare_runs
+from primerforge.projects import export as export_project
+from primerforge.projects import search as search_runs
+
+store = Store(RUNS)
+store.save()
+
 with st.sidebar:
-    st.header("Previous runs")
-    rs = sorted(RUNS.glob("*/result.json"), reverse=True)[:15]
-    if not rs:
-        st.caption("Nothing yet.")
-    for f in rs:
-        try:
-            d = json.loads(f.read_text())
-        except Exception:                                   # noqa: BLE001
-            continue
-        if not d.get("ok"):
-            continue
-        stamp = f.parent.name
-        when = f"{stamp[4:6]}/{stamp[6:8]} {stamp[9:11]}:{stamp[11:13]}"
-        who = d.get("organism") or (d.get("variant") or {}).get("name") or "run"
-        label = f"{when} · {who} · {d.get('mode', d.get('kind', ''))}"
-        if st.button(label, key=str(f), width="stretch"):
-            st.session_state["last"] = d
-            st.rerun()
+    st.header("Your runs")
+    query = st.text_input("Search", placeholder="gene, variant, plasmid, "
+                                                "or a primer sequence",
+                          key="run_search",
+                          help="A sequence is matched against the primers "
+                               "themselves, either strand, so a tube you "
+                               "cannot place leads back to its run.")
+    kinds = sorted({e.kind for e in store.sorted()})
+    pick_kind = st.selectbox("Kind", ["any"] + kinds, key="run_kind")
+    projects = sorted(p for p in store.projects() if p)
+    pick_proj = st.selectbox("Project", ["any"] + projects, key="run_proj")
+    rows = search_runs(store, query,
+                       kind="" if pick_kind == "any" else pick_kind,
+                       project="" if pick_proj == "any" else pick_proj,
+                       limit=40)
+    st.caption(f"{len(rows)} run{'s' if len(rows) != 1 else ''}"
+               + (f" of {len(store.entries)}" if query or
+                  pick_kind != "any" or pick_proj != "any" else ""))
+    for e in rows[:25]:
+        when = e.when[5:16] if e.when else e.run_id
+        line = f"{'★ ' if e.starred else ''}{when} · {e.label[:34]}"
+        if st.button(line, key=f"open_{e.run_id}", width="stretch",
+                     help=e.headline or e.kind):
+            got = store.result(e.run_id)
+            if got:
+                st.session_state["last"] = got
+                st.session_state["opened"] = e.run_id
+                st.rerun()
+
+    opened = st.session_state.get("opened")
+    if opened and store.get(opened):
+        e = store.get(opened)
+        with st.expander("Name this run", expanded=False):
+            nm = st.text_input("Name", value=e.name, key="lab_name")
+            pj = st.text_input("Project", value=e.project, key="lab_proj")
+            star = st.checkbox("Star it", value=e.starred, key="lab_star")
+            if st.button("Save", key="lab_save", width="stretch"):
+                store.label(opened, name=nm, project=pj, starred=star)
+                st.success("Saved.")
+                st.rerun()
+
+    with st.expander("Compare two runs"):
+        ids = [e.run_id for e in store.sorted()]
+        if len(ids) < 2:
+            st.caption("Two runs are needed.")
+        else:
+            def _lab(rid):
+                x = store.get(rid)
+                return f"{rid[4:13]} {x.label[:26]}" if x else rid
+            ca = st.selectbox("First", ids, key="cmp_a",
+                              format_func=_lab)
+            cb = st.selectbox("Second", ids, index=min(1, len(ids) - 1),
+                              key="cmp_b", format_func=_lab)
+            if st.button("Compare", key="cmp_go", width="stretch"):
+                st.session_state["compare"] = (ca, cb)
+                st.rerun()
+
+    with st.expander("Export a project"):
+        choices = (projects or []) + ["everything"]
+        which = st.selectbox("Project", choices, key="exp_which")
+        if st.button("Write it out", key="exp_go", width="stretch"):
+            folder = RUNS / "exports" / re.sub(r"[^A-Za-z0-9._-]+", "_",
+                                               which)
+            got = export_project(store, which, folder,
+                                 every=which == "everything")
+            if got["ok"]:
+                st.success(f"{len(got['runs'])} run(s), {got['oligos']} "
+                           f"oligos written to {got['folder']}")
+                st.caption(f"Open {got['index']}")
+            else:
+                st.warning(got.get("reason", "nothing to export"))
+
+
+# ------------------------------------------------------------ comparison
+pair = st.session_state.get("compare")
+if pair:
+    ra, rb = pair
+    oa, ob = store.result(ra), store.result(rb)
+    st.divider()
+    st.subheader("Two runs, side by side")
+    if not (oa and ob):
+        st.warning("One of those runs no longer has a result on disk.")
+    else:
+        c = compare_runs(oa, ob)
+        ea, eb = store.get(ra), store.get(rb)
+        h1, h2 = st.columns(2)
+        h1.markdown(f"**{ea.label if ea else ra}**  \n"
+                    f"<span class=meta>{ra} · {c['kind_a']}</span>",
+                    unsafe_allow_html=True)
+        h2.markdown(f"**{eb.label if eb else rb}**  \n"
+                    f"<span class=meta>{rb} · {c['kind_b']}</span>",
+                    unsafe_allow_html=True)
+        st.info(c["verdict"])
+        if c["shared_oligos"]:
+            st.markdown("**Oligos in both**")
+            st.dataframe([{"Sequence": o["seq"],
+                           "In the first": o["name_a"],
+                           "In the second": o["name_b"],
+                           "": "renamed" if o["renamed"] else ""}
+                          for o in c["shared_oligos"]], hide_index=True,
+                         width="stretch")
+        o1, o2 = st.columns(2)
+        for col, side, rid in ((o1, "only_a", ra), (o2, "only_b", rb)):
+            if c[side]:
+                with col:
+                    st.markdown(f"**Only in {rid[4:13]}**")
+                    st.dataframe([{"Name": o["name"],
+                                   "Sequence": o["seq"]}
+                                  for o in c[side]], hide_index=True,
+                                 width="stretch")
+        changed = [n for n in c["numbers"] if n["changed"]]
+        if changed:
+            st.markdown("**What moved**")
+            st.dataframe([{"": n["what"], "First": n["a"],
+                           "Second": n["b"],
+                           "Change": (f"{n['delta']:+}"
+                                      if isinstance(n["delta"],
+                                                    (int, float)) else "")}
+                          for n in changed], hide_index=True,
+                         width="stretch")
+        if c["settings"]:
+            st.markdown("**Settings that differed**")
+            st.dataframe([{"": n["what"], "First": n["a"],
+                           "Second": n["b"]} for n in c["settings"]],
+                         hide_index=True, width="stretch")
+        if c["asked_a"] or c["asked_b"]:
+            st.caption(f"Asked: “{c['asked_a']}” · “{c['asked_b']}”")
+    if st.button("Close the comparison", width="stretch"):
+        del st.session_state["compare"]
+        st.rerun()

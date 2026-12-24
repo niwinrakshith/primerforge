@@ -13,6 +13,12 @@ Examples
   python run.py --clone --insert gene.fa --vector pET-28a.gb --tag His
   python run.py --clone --target "Klebsiella pneumoniae" --gene rcsA \
                 --vector pET-28a.gb --method gibson --tag-position c
+  python run.py --list                        what has been designed before
+  python run.py --find "rs1801133"            find a run again
+  python run.py --find GTGYCAGCMGCCGCGGTAA    find it by a primer sequence
+  python run.py --compare RUN_A RUN_B         what changed between two
+  python run.py --name RUN --as "V4 assay" --project "CRO panel"
+  python run.py --export "CRO panel" --out handover/
   python run.py --barcode bacteria
   python run.py --barcode fungi --marker ITS --platform miseq-2x250
   python run.py --barcode Diptera --pair Folmer
@@ -60,6 +66,98 @@ def _order_sheet(out, outdir, stem):
     return path
 
 
+def _print_runs(rows, title: str) -> int:
+    if not rows:
+        print(f"{title}: nothing found.")
+        return 1
+    print(f"{title}: {len(rows)}\n")
+    for e in rows:
+        star = "*" if e.starred else " "
+        proj = f"[{e.project}] " if e.project else ""
+        print(f"{star}{e.run_id}  {e.kind:8} {proj}{e.label[:40]:42}"
+              f"{e.headline[:30]}")
+    return 0
+
+
+def _projects_cli(a) -> int | None:
+    """The commands that look at past runs rather than making one."""
+    from primerforge.projects import Store, compare, export, search
+    if not (a.list or a.find or a.compare or a.name or a.export):
+        return None
+    store = Store(a.runs)
+    store.save()
+    if a.list:
+        by_project = store.projects()
+        if len(by_project) > 1:
+            for proj in sorted(by_project, key=lambda p: (p == "", p)):
+                print(f"\n== {proj or '(not in a project)'}")
+                _print_runs(by_project[proj], "runs")
+            return 0
+        return _print_runs(store.sorted(), "runs")
+    if a.find:
+        return _print_runs(search(store, a.find), f"matching {a.find!r}")
+    if a.name:
+        e = store.label(a.name, name=a.label_as, project=a.project,
+                        tags=a.label or None)
+        if not e:
+            print(f"No run called {a.name!r}. Try --list.", file=sys.stderr)
+            return 1
+        print(f"{e.run_id}: {e.label}"
+              + (f"  [{e.project}]" if e.project else "")
+              + (f"  tags: {', '.join(e.tags)}" if e.tags else ""))
+        return 0
+    if a.compare:
+        ra, rb = a.compare
+        oa, ob = store.result(ra), store.result(rb)
+        for rid, got in ((ra, oa), (rb, ob)):
+            if not got:
+                print(f"No result for {rid!r}.", file=sys.stderr)
+                return 1
+        c = compare(oa, ob)
+        print(f"\n{ra}  vs  {rb}\n")
+        print(c["verdict"] + "\n")
+        if not c["same_kind"]:
+            print(f"  (one is a {c['kind_a']} run, the other a "
+                  f"{c['kind_b']} run)\n")
+        if c["shared_oligos"]:
+            print("  shared oligos:")
+            for o in c["shared_oligos"]:
+                extra = (f"   {o['name_a']} -> {o['name_b']}"
+                         if o["renamed"] else f"   {o['name_a']}")
+                print(f"    {o['seq']:34}{extra}")
+        for side, rid in (("only_a", ra), ("only_b", rb)):
+            if c[side]:
+                print(f"  only in {rid}:")
+                for o in c[side]:
+                    print(f"    {o['seq']:34}   {o['name']}")
+        changed = [n for n in c["numbers"] if n["changed"]]
+        if changed:
+            print("\n  what moved:")
+            for n in changed:
+                d = (f"  ({n['delta']:+})"
+                     if isinstance(n["delta"], (int, float)) else "")
+                print(f"    {n['what']:28} {str(n['a']):>14} -> "
+                      f"{str(n['b']):<14}{d}")
+        if c["settings"]:
+            print("\n  settings that differed:")
+            for n in c["settings"]:
+                print(f"    {n['what']:28} {str(n['a']):>14} -> {n['b']}")
+        return 0
+    if a.export:
+        every = a.export.lower() in ("all", "everything", "*")
+        got = export(store, a.export, a.out, every=every)
+        if not got["ok"]:
+            print(got.get("reason", "nothing to export"), file=sys.stderr)
+            return 1
+        print(f"{len(got['runs'])} run(s), {got['oligos']} oligos -> "
+              f"{got['folder']}")
+        print(f"Open {got['index']}")
+        for f in got["failed"]:
+            print(f"  ! {f['run']}: {f['why']}")
+        return 0
+    return None
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog="primerforge",
@@ -83,6 +181,26 @@ def main(argv=None) -> int:
                          "miss strains (auto), never, or always try")
     ap.add_argument("--gene-choice",
                     help="when --gene matches several genes, which one")
+    ap.add_argument("--list", action="store_true",
+                    help="list past runs, newest first")
+    ap.add_argument("--find", metavar="QUERY",
+                    help="search past runs: an organism, gene, variant, "
+                         "plasmid or a primer sequence (either strand)")
+    ap.add_argument("--compare", nargs=2, metavar=("RUN_A", "RUN_B"),
+                    help="what changed between two runs")
+    ap.add_argument("--name", metavar="RUN",
+                    help="the run to label, with --as, --project or --tag")
+    ap.add_argument("--as", dest="label_as", metavar="NAME",
+                    help="what to call that run")
+    ap.add_argument("--project", metavar="NAME",
+                    help="the project to file it under")
+    ap.add_argument("--label", action="append", default=[],
+                    metavar="WORD",
+                    help="a label for that run; repeat for several")
+    ap.add_argument("--export", metavar="PROJECT",
+                    help="write a project out as one folder, or 'all'")
+    ap.add_argument("--runs", type=Path, default=Path("runs"),
+                    help="where runs are kept (default: runs/)")
     ap.add_argument("--reactions", type=int, default=10,
                     help="how many reactions the master mix is for "
                          "(default 10)")
@@ -178,6 +296,9 @@ def main(argv=None) -> int:
     ap.add_argument("--regions", type=int, default=6,
                     help="candidate regions to keep from the search")
     a = ap.parse_args(argv)
+    early = _projects_cli(a)
+    if early is not None:
+        return early
 
     gene = a.gene
     if a.sequence:

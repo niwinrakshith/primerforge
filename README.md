@@ -179,6 +179,46 @@ zebrafish, CHO ...).
 **SYBR Green** is a third assay type alongside qPCR-with-probe and
 conventional PCR: qPCR-sized products, no probe.
 
+## Finding a run again
+
+Every design lands in its own dated folder, which is useless three
+months later. So runs are indexed: give one a name, file it under a
+project, star it, and find it again by organism, gene, variant,
+plasmid, mode or date.
+
+**Search by primer sequence.** Paste a sequence off a tube you can no
+longer place and it finds the run that designed it, matching either
+strand and accepting a fragment. Word searches ignore the sequences, so
+looking for "cat" does not return half the store.
+
+**Compare two runs.** Oligos are matched by sequence rather than by
+name, because the name is regenerated each run and the sequence is what
+you ordered. The comparison says what is shared, what went, what came,
+which figures moved and by how much, which settings differed, and
+finishes with a sentence: the same oligos and the same numbers, the same
+oligos with something re-measured, or two different designs.
+
+**Export a project** as one folder: a report, an order sheet and the raw
+result per run, one table of every oligo in the project, and a contents
+page linking them. If one report cannot be built the run is still
+exported with its result and its oligos, and the index says why — a
+handover should not quietly lose a run.
+
+The index is a single file beside the runs and is rebuilt from the runs
+themselves whenever it is missing, so deleting it loses nothing but the
+names people typed.
+
+From the command line:
+
+```
+python run.py --list                      what has been designed before
+python run.py --find rs1801133            find a run again
+python run.py --find GTGYCAGCMGCCGCGGTAA  find it by a primer sequence
+python run.py --compare RUN_A RUN_B       what changed between two
+python run.py --name RUN --as "V4 assay" --project "CRO panel"
+python run.py --export "CRO panel" --out handover/
+```
+
 ## Ordering and running it
 
 Every report ends with the two things that otherwise get done by hand on
@@ -600,7 +640,7 @@ bench, change the number there and re-run. Do not edit thresholds anywhere else.
 python3 -m pytest tests -q
 ```
 
-444 tests, offline: no network, no BLAST. They cover the adaptive rules, the
+488 tests, offline: no network, no BLAST. They cover the adaptive rules, the
 3'-end binding rule, gene lookup, prompt parsing and the figures, including
 regressions for every bug found during the build.
 
@@ -625,6 +665,7 @@ primerforge/mutate.py      edits, mutagenic primers, the plasmid that results
 primerforge/barcode.py     markers, published pairs, coverage, resolution
 primerforge/runinfo.py     versions, provenance, the methods paragraph
 primerforge/order.py       scale, purification, order sheets, master mixes
+primerforge/projects.py    the run index, search, comparison, export
 primerforge/conserved.py   automatic region search
 primerforge/design.py      Primer3 wrapper, probe post-checks
 primerforge/ispcr.py       BLAST in-silico PCR, scoring
@@ -649,6 +690,11 @@ reports/                   HTML and CSV output
 | Annealing temperature | Taq under the Tm, Q5 above it | 58 C primers give **53 C for Taq and 61 C for Q5**, which is NEB's own rule |
 | A sequencing walk | has no master mix | mix and cycling are empty, and the step says each primer goes in its own reaction |
 | Two-tube ARMS | the allele primers must not be pooled | flagged, with the contents of each tube listed separately |
+| 95 real runs, indexed from disk | every kind described correctly | all 95 read back with a title and a headline figure; the index rebuilds from the runs alone |
+| Search by a primer sequence | finds its run, either strand | found on the forward sequence and on its reverse complement, and from a fragment |
+| Two identical reruns, compared | should agree | same oligos, same numbers, reported as complete agreement |
+| A design with one primer changed | should say which | 2 shared, 1 gone, 1 new, matched by sequence through a rename |
+| A run whose report cannot be built | must still be exported | result and order sheet written, reason given in the contents page |
 | Every catalogued 16S primer, against the real E. coli 16S gene | land where their names say | **all six pairs land exactly where E. coli numbering puts them** (27F at 8-27, 515F at 515, 806R ending at 806, 1492R at 1492) |
 | Folmer and Leray amplicons, measured on real insect COI | 658 bp and 313 bp between the primers | **658 and 313 exactly**, from 709 bp and 365 bp amplicons less their primers |
 | 515F/806R across 30 diverse bacteria | high, with known gaps | 96.7%, **missing *Propionibacterium*** — the documented Actinobacteria gap in the EMP pair |
