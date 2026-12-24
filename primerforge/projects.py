@@ -59,15 +59,30 @@ class Entry:
         every three-letter word is a substring of some primer, so a
         search for "cat" would hit half the store. Sequences are matched
         on their own path instead."""
-        return " ".join([self.run_id, self.kind, self.title, self.name,
-                         self.project, self.organism, self.target,
-                         self.mode, self.asked, self.headline,
-                         " ".join(self.tags)]).lower()
+        parts = [self.run_id, self.kind, self.title, self.name,
+                 self.project, self.organism, self.target,
+                 self.mode, self.asked, self.headline, *self.tags]
+        return " ".join(_text(x) for x in parts).lower()
 
 
 # --------------------------------------------------------------------------
 # Reading a finished run
 # --------------------------------------------------------------------------
+def _text(x) -> str:
+    """Any indexed field as plain text. Older runs sometimes hold a dict
+    (a gene record) where the index expects a name."""
+    if x is None:
+        return ""
+    if isinstance(x, str):
+        return x
+    if isinstance(x, dict):
+        for k in ("name", "symbol", "gene", "label", "id"):
+            if isinstance(x.get(k), str) and x[k]:
+                return x[k]
+        return ""
+    return str(x)
+
+
 def describe(out: dict) -> dict:
     """The few fields worth indexing, pulled from any kind of run."""
     kind = out.get("kind") or "design"
@@ -124,6 +139,8 @@ def describe(out: dict) -> dict:
         pass
     if not title:
         title = organism or kind
+    organism, target, title, headline = (_text(organism), _text(target),
+                                         _text(title), _text(headline))
     return {"kind": kind, "organism": organism, "target": target,
             "title": title, "headline": headline,
             "mode": out.get("mode") or ""}

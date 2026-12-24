@@ -1,3 +1,4 @@
 primer3-py>=2.0
-streamlit>=1.30
+streamlit>=1.50
+pandas>=2.0
 pytest>=7.0

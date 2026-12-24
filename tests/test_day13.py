@@ -380,3 +380,11 @@ def test_a_run_that_failed_is_still_indexed(tmp_path):
               {"kind": "snp", "ok": False, "reason": "no primers"})
     e = pj.Store(tmp_path).get("20260101-000000")
     assert e is not None and e.ok is False
+
+
+def test_dict_valued_fields_do_not_break_search():
+    from primerforge.projects import Entry, _text
+    e = Entry(run_id="r1", kind="design", target={"name": "glmM"},
+              organism={"name": "H. pylori"}, tags=["a", {"x": 1}])
+    assert "glmm" in e.haystack()
+    assert _text({"name": "x"}) == "x" and _text(None) == ""

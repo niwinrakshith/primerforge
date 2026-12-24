@@ -1,5 +1,7 @@
 # PrimerForge
 
+**New here? Read [USER_GUIDE.md](USER_GUIDE.md). Mac: double-click `start.command`.**
+
 Primer and probe design for any organism and any gene, with in-silico PCR
 against many strains of the target and its closest relatives. Internal lab
 tool. Bacteria, fungi, parasites, viruses, phages and resistance genes all go

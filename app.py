@@ -9,58 +9,50 @@ from pathlib import Path
 
 import streamlit as st
 
-from primerforge import clarify, figures
+from primerforge import clarify, figures, ui
 from primerforge.ispcr import BlastMissing, require_blast
 from primerforge.pipeline import Request, run, run_panel
 from primerforge.prompt import parse, to_request
 from primerforge.report import csv_report, html_report, text_report
 
 st.set_page_config(page_title="PrimerForge", page_icon="\U0001f9ec",
-                   layout="centered")
+                   layout="wide", initial_sidebar_state="expanded")
+
+# ------------------------------------------------------------ optional password
+# For a hosted copy: set PRIMERFORGE_PASSWORD (environment variable or the
+# host's secrets) and the app asks for it first. Unset, nothing changes.
+import os as _os
+
+
+def _gate() -> None:
+    want = _os.environ.get("PRIMERFORGE_PASSWORD", "")
+    if not want:
+        try:
+            want = str(st.secrets.get("PRIMERFORGE_PASSWORD", ""))
+        except Exception:                                   # noqa: BLE001
+            want = ""
+    if not want or st.session_state.get("_authed"):
+        return
+    st.markdown(ui.CSS, unsafe_allow_html=True)
+    st.markdown(ui.HERO, unsafe_allow_html=True)
+    got = st.text_input("Password", type="password")
+    if got and got == want:
+        st.session_state["_authed"] = True
+        st.rerun()
+    elif got:
+        st.error("That is not the password.")
+    st.stop()
+
+
+_gate()
 
 REPORTS = Path("reports")
 RUNS = Path("runs")
 
-EXAMPLES = [
-    ("Bacterial gene",
-     "qPCR for Helicobacter pylori glmM gene"),
-    ("Gene by description",
-     "conventional PCR for the urease gene of H. pylori"),
-    ("RT-qPCR (mRNA)",
-     "RT-qPCR for human GAPDH"),
-    ("Cloning",
-     "clone my gene into pET-28a with an N-terminal His tag"),
-    ("Sequencing walk",
-     "sequencing primers to cover my whole plasmid"),
-    ("SNP genotyping",
-     "ARMS primers for rs1801133"),
-    ("Make a mutation",
-     "site-directed mutagenesis S450L in my plasmid"),
-    ("Metabarcoding",
-     "16S metabarcoding of soil bacteria, MiSeq 2x300"),
-    ("Resistance mutation",
-     "detect rpoB S450L in M. tuberculosis"),
-    ("No gene \u2014 find one",
-     "qPCR for Candida auris"),
-]
+EXAMPLES = [(t[1], t[3]) for t in ui.TILES]
 
-st.markdown("""
-<style>
-.block-container{max-width:880px;padding-top:2.2rem}
-.pf-card{border:1px solid rgba(128,128,128,.28);border-radius:10px;
-padding:16px 18px;margin:12px 0}
-.pf-best{border-color:#00a86b;border-width:2px}
-.pf-seq{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;
-word-break:break-all}
-.pf-ok{color:#00794f;font-weight:600}
-.pf-bad{color:#c1121f;font-weight:600}
-.pf-note{font-size:13px;opacity:.75}
-</style>
-""", unsafe_allow_html=True)
-
-st.title("PrimerForge")
-st.caption("Primer and probe design for any organism, checked against close "
-           "relatives by in-silico PCR.")
+st.markdown(ui.CSS, unsafe_allow_html=True)
+st.markdown(ui.HERO, unsafe_allow_html=True)
 
 # ---------------------------------------------------------------- BLAST check
 try:
@@ -73,21 +65,39 @@ except BlastMissing as e:
 if "prompt" not in st.session_state:
     st.session_state.prompt = EXAMPLES[0][1]
 
+st.markdown('<div class="pf-label">1 &nbsp;·&nbsp; Say what you need</div>',
+            unsafe_allow_html=True)
 st.text_area(
     "What do you want to design?",
     key="prompt",
-    height=90,
+    height=96,
+    label_visibility="collapsed",
+    placeholder="e.g. qPCR for Helicobacter pylori glmM gene",
     help="Plain language. Name the organism, and a gene if you have one. "
          "Leave the gene out and a specific region is found automatically.")
 
-cols = st.columns(len(EXAMPLES))
-for c, (label, ex) in zip(cols, EXAMPLES):
-    if c.button(label, width="stretch", help=ex):
-        st.session_state.prompt = ex
-        st.rerun()
+
+def _use_example(text: str) -> None:
+    st.session_state.prompt = text
+
+
+st.markdown('<div class="pf-label">or start from a template</div>',
+            unsafe_allow_html=True)
+for row in range(0, len(ui.TILES), 5):
+    cols = st.columns(5)
+    for k, (c, (ico, title, desc, ex)) in enumerate(
+            zip(cols, ui.TILES[row:row + 5])):
+        with c.container(key=f"tile_{row + k}"):
+            st.markdown(f'<div class="pf-tile-ico">{ico}</div>'
+                        f'<div class="pf-tile-t">{title}</div>'
+                        f'<div class="pf-tile-d">{desc}</div>',
+                        unsafe_allow_html=True)
+            st.button("Use", key=f"use_{row + k}", on_click=_use_example,
+                      args=(ex,), width="stretch", help=ex)
 
 p = parse(st.session_state.prompt)
-st.markdown(f"**Understood as:** {p.summary()}")
+st.markdown(ui.chips([("Understood as", p.summary())]),
+            unsafe_allow_html=True)
 
 CACHE = Path("cache/genomes")
 if st.session_state.get("_q_for") != st.session_state.prompt:
@@ -127,7 +137,8 @@ if questions:
         if detail:
             st.caption(detail)
     p = clarify.apply_answers(p, answers)
-    st.markdown(f"**Now reads as:** {p.summary()}")
+    st.markdown(ui.chips([("Now reads as", p.summary())]),
+                unsafe_allow_html=True)
 else:
     for u in p.uncertain:
         st.caption(f"\u26a0\ufe0f {u}")
@@ -478,7 +489,9 @@ else:
         "Or paste a target sequence (FASTA or raw) — overrides the gene",
         value=p.sequence or "", height=80)
 
-go = st.button("Design", type="primary", width="stretch")
+st.markdown('<div class="pf-label">2 &nbsp;·&nbsp; Design it</div>',
+            unsafe_allow_html=True)
+go = st.button("\u26a1  Design primers", type="primary", width="stretch")
 
 # ---------------------------------------------------------------- run
 if go:
@@ -1497,9 +1510,80 @@ if out:
                        file_name=f"{safe}.json", mime="application/json",
                        width="stretch")
 
+    # ---- headline numbers and an interactive comparison of the sets
+    _b = out["results"][0]
+    _bev, _bs = _b["evaluation"], _b["set"]
+    _incl = _bev.get("inclusivity_pct")
+    _nt = _bev.get("nontarget_total") or 0
+    _ex_ok = _bev.get("exclusivity_ok")
+    _tms = [o["tm"] for o in (_bs.get("forward"), _bs.get("reverse"))
+            if o and isinstance(o.get("tm"), (int, float))]
+    st.markdown(ui.stats([
+        (f"{_incl}%" if _incl is not None else "n/a", "of targets detected",
+         ui.tone(_incl, 95, 80)),
+        (("clean" if _ex_ok else "cross-reacts") if _nt else "not tested",
+         f"against {_nt} non-targets" if _nt else "specificity",
+         ("good" if _ex_ok else "bad") if _nt else "warn"),
+        (f"{_bs['pair']['amplicon_len']} bp", "amplicon", ""),
+        (f"{min(_tms):.1f}\u2013{max(_tms):.1f} \u00b0C" if _tms else "n/a",
+         "primer Tm", ""),
+        (str(len(out["results"])), "candidate sets", ""),
+    ]), unsafe_allow_html=True)
+
+    if len(out["results"]) > 1:
+        try:
+            import altair as alt
+            import pandas as pd
+            _rows = [{"Set": f"Set {n}",
+                      "Amplicon (bp)": x["set"]["pair"]["amplicon_len"],
+                      "Targets detected (%)": x["evaluation"].get(
+                          "inclusivity_pct") or 0,
+                      "Score": x["score"],
+                      "Type": "IUPAC" if x.get("degenerate") else "plain",
+                      "Clean vs non-targets": (
+                          "yes" if x["evaluation"].get("exclusivity_ok")
+                          else "no")}
+                     for n, x in enumerate(out["results"], 1)]
+            _ch = (alt.Chart(pd.DataFrame(_rows))
+                   .mark_circle(opacity=.9, stroke="#0b1220", strokeWidth=2)
+                   .encode(
+                       x=alt.X("Amplicon (bp):Q",
+                               scale=alt.Scale(zero=False)),
+                       y=alt.Y("Targets detected (%):Q",
+                               scale=alt.Scale(domain=[
+                                   max(0, min(r_["Targets detected (%)"]
+                                              for r_ in _rows) - 5), 101])),
+                       size=alt.Size("Score:Q", legend=None,
+                                     scale=alt.Scale(range=[200, 900])),
+                       color=alt.Color("Type:N", scale=alt.Scale(
+                           domain=["plain", "IUPAC"],
+                           range=["#2dd4bf", "#f59e0b"])),
+                       tooltip=["Set", "Amplicon (bp)",
+                                "Targets detected (%)", "Score", "Type",
+                                "Clean vs non-targets"])
+                   .properties(height=230)
+                   .configure(background="transparent")
+                   .configure_axis(labelColor="#9fb0c6", titleColor="#9fb0c6",
+                                   gridColor="#243049", domainColor="#334155")
+                   .configure_legend(labelColor="#9fb0c6",
+                                     titleColor="#9fb0c6")
+                   .interactive())
+            with st.expander("Compare the candidate sets (hover for "
+                             "details)", expanded=True):
+                st.altair_chart(_ch, width="stretch")
+        except Exception as _exc:                           # noqa: BLE001
+            st.caption(f"(comparison chart unavailable: {_exc})")
+
+    st.markdown('<div class="pf-label">Candidate sets</div>',
+                unsafe_allow_html=True)
     for i, r in enumerate(out["results"], 1):
         s_set, ev = r["set"], r["evaluation"]
-        with st.container(border=True):
+        _star = "\u2b50 " if i == 1 else ""
+        _title = (f"{_star}Set {i} \u00b7 "
+                  f"{s_set['pair']['amplicon_len']} bp \u00b7 "
+                  f"{ev.get('inclusivity_pct')}% detected \u00b7 "
+                  f"{'IUPAC' if r.get('degenerate') else 'plain'}")
+        with st.expander(_title, expanded=(i == 1)):
             is_deg = bool(r.get("degenerate"))
             st.markdown(
                 f"**Set {i}** \u00b7 score {r['score']} \u00b7 "
@@ -1510,6 +1594,16 @@ if out:
                 + ("  \u2b50 best" if i == 1 else "")
                 + (" \u2014 ranked first because it detects more targets "
                    "than any plain set" if r.get("promoted") else ""))
+
+            _present = [(lab, s_set.get(k)) for lab, k in
+                        (("Forward", "forward"), ("Reverse", "reverse"),
+                         ("Probe", "probe")) if s_set.get(k)]
+            for _col, (_lab, _o) in zip(st.columns(len(_present)), _present):
+                with _col:
+                    st.markdown(ui.oligo_card(_lab, _o["seq"], _o["tm"],
+                                              _o["gc"], _o["len"]),
+                                unsafe_allow_html=True)
+                    st.code(_o["seq"], language=None)
 
             table = []
             for label, key in (("Forward", "forward"), ("Reverse", "reverse"),
@@ -1623,7 +1717,9 @@ store = Store(RUNS)
 store.save()
 
 with st.sidebar:
-    st.header("Your runs")
+    st.markdown('<div class="pf-brand">Primer<span>Forge</span></div>',
+                unsafe_allow_html=True)
+    st.caption("Your saved runs")
     query = st.text_input("Search", placeholder="gene, variant, plasmid, "
                                                 "or a primer sequence",
                           key="run_search",
